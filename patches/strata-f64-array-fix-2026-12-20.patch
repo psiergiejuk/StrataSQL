@@ -1,0 +1,126 @@
+--- a/compiler/src/00_state.core
++++ b/compiler/src/00_state.core
+@@ -390,6 +390,7 @@
+     size: i64    # bajty całego bufora
+     fn_id: i64   # 0 = globalny (poza ciałem funkcji), inaczej g_buf_scope w chwili deklaracji
+     elem: i64    # 1 = `buf` (bajty), 8 = `var a: [N]i64` (elementy 64-bitowe)
++    is_f64: i64  # 1 = `var a: [N]f64` — element to bit-wzorzec IEEE-754, nie liczba całkowita
+     count: i64   # liczba elementów (dla elem=8 = N, dla buf = size)
+     stk_slot: i64
+     in_bss: i64
+--- a/compiler/src/32_decls.core
++++ b/compiler/src/32_decls.core
+@@ -174,11 +174,13 @@
+             cnt_a = 1
+         }
+         eat_req(31)
+-        # opcjonalne `i64`/`u8` po `]`; inne typy odrzucamy jawnie
++        # opcjonalne `i64`/`f64`/`u8` po `]`; inne typy odrzucamy jawnie
++        is_f64_arr = 0
+         if peek_kind() == 1 {
+             if tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "u8") == 1 {
+                 diag_err(g_tok_i, "E1005", "byte arrays are `buf b[N]`, not `var b: [N]u8`")
+             }
++            if tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "f64") == 1 { is_f64_arr = 1 }
+             adv()
+         }
+         lim_need("bufs", g_buf_cnt, 1024)
+@@ -190,6 +192,7 @@
+             bufs.size[bid_a] = cnt_a * 8
+             bufs.fn_id[bid_a] = g_buf_scope
+             bufs.elem[bid_a] = 8
++            bufs.is_f64[bid_a] = is_f64_arr
+             bufs.count[bid_a] = cnt_a
+             bufs.stk_slot[bid_a] = 0
+             bufs.in_bss[bid_a] = 0
+--- a/compiler/src/36_loop_opt.core
++++ b/compiler/src/36_loop_opt.core
+@@ -188,6 +188,15 @@
+     }
+ }
+ 
++# `var a: [N]f64`: do tablicy trafia 8-bajtowy bit-wzorzec IEEE-754, więc całkowitoliczbowe
++# wyrażenie po prawej trzeba najpierw przekonwertować (`cvtsi2sd`), tak jak przy skalarnym `f64`.
++fn emit_buf_store_f64_coerce(bid: i64) {
++    if bufs.elem[bid] == 8 and bufs.is_f64[bid] == 1 and g_expr_is_f64 == 0 {
++        emit_hex("F2480F2AC066480F7EC0")
++        g_expr_is_f64 = 1
++    }
++}
++
+ fn emit_buf_store_stmt(bid: i64, idx: i64) {
+     is_arr_w = bufs.elem[bid]
+     g_tok_i = idx + 2
+@@ -197,6 +206,7 @@
+             g_tok_i += 2
+             eat(6)
+             parse_expr()
++            emit_buf_store_f64_coerce(bid)
+             emit_bss_const_store(bufs.ro_off[bid] + bc * is_arr_w, 6, is_arr_w)
+             return
+         }
+@@ -206,6 +216,7 @@
+         g_tok_i += 2
+         eat(6)
+         parse_expr()
++        emit_buf_store_f64_coerce(bid)
+         emit_load_buf_ptr_rcx(bid)
+         emit_sib_buf_store_reg(brg, is_arr_w)
+         return
+@@ -216,6 +227,7 @@
+     eat(31)
+     eat(6)
+     parse_expr()
++    emit_buf_store_f64_coerce(bid)
+     emit_u8(0x5A)
+     emit_load_buf_ptr_rcx(bid)
+     if is_arr_w == 8 {
+--- a/compiler/src/40_stmt_fn.core
++++ b/compiler/src/40_stmt_fn.core
+@@ -821,6 +821,7 @@
+     bufs.size[bid] = sz
+     bufs.fn_id[bid] = g_buf_scope
+     bufs.elem[bid] = 1
++    bufs.is_f64[bid] = 0
+     bufs.count[bid] = sz
+     bufs.stk_slot[bid] = 0; bufs.in_bss[bid] = 0
+     g_buf_cnt = bid + 1
+--- a/compiler/src/30_symbols_expr.core
++++ b/compiler/src/30_symbols_expr.core
+@@ -1880,6 +1880,7 @@
+                     if bc_r >= 0 {
+                         g_tok_i += 2
+                         emit_bss_const_load(bufs.ro_off[bid] + bc_r * bufs.elem[bid], bufs.elem[bid])
++                        if bufs.is_f64[bid] == 1 { g_expr_is_f64 = 1 }
+                         return 0
+                     }
+                 }
+@@ -1888,6 +1889,7 @@
+                     g_tok_i += 2
+                     emit_load_buf_ptr_rcx(bid)
+                     emit_sib_buf_load_reg(brg, bufs.elem[bid])
++                    if bufs.is_f64[bid] == 1 { g_expr_is_f64 = 1 }
+                     return 0
+                 }
+                 parse_expr()
+@@ -1896,6 +1898,10 @@
+                     emit_bounds_check(bufs.count[bid])
+                     emit_load_buf_ptr_rcx(bid)
+                     emit_hex("488B04C1")
++                    # `var a: [N]f64`: w RAX leży bit-wzorzec IEEE-754, a nie liczba całkowita.
++                    # Bez tej flagi dalsza arytmetyka robiła `cvtsi2sd` na bitach 1.5
++                    # (= 4609434218613702656) i dawała NaN/śmieci.
++                    if bufs.is_f64[bid] == 1 { g_expr_is_f64 = 1 }
+                     return 0
+                 }
+                 emit_bounds_check(bufs.size[bid])
+--- a/compiler/src/81_arm64_stmt.core
++++ b/compiler/src/81_arm64_stmt.core
+@@ -441,6 +441,7 @@
+             if g_buf_cnt < 256 {
+                 bufs.start[g_buf_cnt] = bs; bufs.length[g_buf_cnt] = bl
+                 bufs.ro_off[g_buf_cnt] = off; bufs.size[g_buf_cnt] = bsz
++                bufs.is_f64[g_buf_cnt] = 0
+                 g_buf_cnt += 1
+             }
+             continue
