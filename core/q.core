@@ -59,8 +59,76 @@ q16 = "SELECT cat, n FROM t WHERE n >= 999 ORDER BY n"
 q17 = "SELECT cat, n FROM t WHERE n >= 999 ORDER BY n DESC"
 q18 = "SELECT cat, count(*), sum(n), min(n), max(n), avg(n) FROM t GROUP BY cat"
 q19 = "SELECT n, count(*), sum(val) FROM t GROUP BY n"
+q20 = "SELECT id, name FROM t WHERE id >= 199998"
+q21 = "SELECT count(*) FROM t WHERE id != 5"
+q22 = "SELECT count(*) FROM t WHERE id <> 5"
+q23 = "SELECT id, n FROM t WHERE n != 999 ORDER BY id DESC LIMIT 4"
+q24 = "SELECT id FROM t ORDER BY id DESC LIMIT 4"
+q25 = "SELECT id FROM t ORDER BY rowid DESC LIMIT 4"
 run1(q16[0..q16.len])
 run1(q17[0..q17.len])
 run1(q18[0..q18.len])
 run1(q19[0..q19.len])
+run1(q20[0..q20.len])
+run1(q21[0..q21.len])
+run1(q22[0..q22.len])
+run1(q23[0..q23.len])
+run1(q24[0..q24.len])
+run1(q25[0..q25.len])
+
+// ---- etap 7: DISTINCT, IN, LIKE, LIMIT/OFFSET ----
+q26 = "SELECT id FROM t ORDER BY id LIMIT 3 OFFSET 2"
+q27 = "SELECT id FROM t ORDER BY id DESC LIMIT 2, 3"
+q28 = "SELECT DISTINCT cat FROM t ORDER BY cat"
+q29 = "SELECT DISTINCT n FROM t WHERE n >= 995"
+q30 = "SELECT DISTINCT cat, n FROM t WHERE n >= 999 ORDER BY n"
+q31 = "SELECT DISTINCT val FROM t WHERE n >= 999 ORDER BY val DESC LIMIT 5"
+q32 = "SELECT count(*) FROM t WHERE n IN (995, 996, 1000)"
+q33 = "SELECT id, n FROM t WHERE id IN (1, 5, 199999) ORDER BY id"
+q34 = "SELECT cat, count(*) FROM t WHERE cat IN ('cat1', 'cat2') GROUP BY cat"
+q35 = "SELECT cat, count(*) FROM t WHERE cat LIKE 'cat1%' GROUP BY cat"
+q36 = "SELECT count(*) FROM t WHERE cat NOT LIKE 'cat1%'"
+q37 = "SELECT n, count(*) FROM t WHERE n >= 995 GROUP BY n LIMIT 3"
+q38 = "SELECT n, count(*) FROM t WHERE n >= 995 GROUP BY n LIMIT 2 OFFSET 1"
+run1(q26[0..q26.len])
+run1(q27[0..q27.len])
+run1(q28[0..q28.len])
+run1(q29[0..q29.len])
+run1(q30[0..q30.len])
+run1(q31[0..q31.len])
+run1(q32[0..q32.len])
+run1(q33[0..q33.len])
+run1(q34[0..q34.len])
+run1(q35[0..q35.len])
+run1(q36[0..q36.len])
+run1(q37[0..q37.len])
+run1(q38[0..q38.len])
+
+// ---- etap 8: HAVING ----
+q39 = "SELECT cat, count(*) FROM t GROUP BY cat HAVING count(*) > 2222"
+q40 = "SELECT cat FROM t GROUP BY cat HAVING count(n) > 2222"
+q41 = "SELECT cat, sum(n) FROM t GROUP BY cat HAVING sum(n) > 1110000"
+q42 = "SELECT cat, avg(val) FROM t GROUP BY cat HAVING avg(val) > 500"
+q43 = "SELECT n, count(*) FROM t WHERE n >= 995 GROUP BY n HAVING count(*) > 210 LIMIT 2"
+q44 = "SELECT cat, min(n), max(n) FROM t GROUP BY cat HAVING max(n) >= 1000 AND min(n) < 5"
+q45 = "SELECT count(*) FROM t HAVING count(*) > 5"
+q46 = "SELECT count(*) FROM t HAVING count(*) > 500000"
+q47 = "SELECT cat, count(*), sum(n), min(n), max(n), avg(n) FROM t GROUP BY cat HAVING min(n) < 3"
+run1(q39[0..q39.len])
+run1(q40[0..q40.len])
+run1(q41[0..q41.len])
+run1(q42[0..q42.len])
+run1(q43[0..q43.len])
+run1(q44[0..q44.len])
+run1(q45[0..q45.len])
+run1(q46[0..q46.len])
+run1(q47[0..q47.len])
+
+// ---- etap 8: jawne odmowy dla agregatów na kolumnach tekstowych ----
+q48 = "SELECT min(cat) FROM t"
+q49 = "SELECT max(cat) FROM t"
+q50 = "SELECT cat, max(cat) FROM t GROUP BY cat"
+run1(q48[0..q48.len])
+run1(q49[0..q49.len])
+run1(q50[0..q50.len])
 exit(0)

@@ -7,11 +7,13 @@ buf _pun[16]
 buf _names[1024]          // sklejone nazwy kolumn
 var _noff: [64]i64        // offset nazwy w _names
 var _nlen: [64]i64        // długość nazwy
-var _ncol: i64
+var _dncol: i64
 
-var _base: i64
-var _psize: i64
-var _npage: i64
+var _dbase: i64
+var _dpsize: i64
+var _dnpage: i64
+var _dfd: i64
+var _msize: i64          // rozmiar pliku w chwili mmap
 var _ln: i64              // wskaźnik na 16-bajtowy scratch na varinty
 
 // ---- kursor ----
@@ -22,6 +24,9 @@ var _cni: i64             // indeks komórki w liściu
 var _cnc: i64             // liczba komórek w liściu
 var _crec: i64            // wskaźnik na rekord bieżącego wiersza
 var _cbody: i64           // wskaźnik na ciało rekordu
+buf _ofb[262144]          // rekord z overflow złożony w całość (ETAP 6)
+var _rec_of: i64          // 1 = rekord NIE leży w całości na stronie (skopiowany do _ofb)
+var _rec_big: i64         // 1 = rekord większy niż bufor _ofb
 var _stype: [64]i64
 var _coff: [64]i64
 var _csize: [64]i64
@@ -77,40 +82,86 @@ fn rd_int(p: i64, n: i64) -> i64 {
     return v
 }
 
-var _f8: [4]f64
+var _dbf8: [4]f64
 fn rd_f64be(p: i64) -> f64 {
-    pan = sys.slice_ptr(_f8[0..4])
+    pan = sys.slice_ptr(_dbf8[0..4])
     i = 7
     loop i >= 0 {
         __mem_st8(pan + (7 - i), __mem_ld8(p + i))
         i = i - 1
     }
-    return _f8[0]
+    return _dbf8[0]
 }
 
 // ---- otwarcie bazy ----
 pub fn open_db(path: []u8) -> i64 {
     fd = sys.open(sys.slice_ptr(path), 0, 0)
     if fd < 0 { return -1 }
+    _dfd = fd
     size = sys.lseek(fd, 0, 2)
     if size < 512 { return -1 }
-    _base = sys.mmap(0, size, 1, 2, fd, 0)
-    if _base < 0 { return -2 }
-    _psize = be16(_base + 16)
-    if _psize == 1 { _psize = 65536 }
-    _npage = be32(_base + 28)
+    _msize = size
+    _dbase = sys.mmap(0, size, 1, 2, fd, 0)
+    if _dbase < 0 { return -2 }
+    _dpsize = be16(_dbase + 16)
+    if _dpsize == 1 { _dpsize = 65536 }
+    _dnpage = be32(_dbase + 28)
     _ln = sys.slice_ptr(_pun[0..16])
     return 0
 }
 
-pub fn page_size() -> i64 = _psize
-pub fn page_count() -> i64 = _npage
+// Ponowne zmapowanie po zapisie: plik mógł urosnąć (nowe strony) albo zmienić się
+// licznik stron w nagłówku. Bez tego czytnik czytałby nieaktualny rozmiar pliku
+// i mógł wyjść poza mapowanie (SIGBUS), bo mmap ma długość z chwili otwarcia.
+pub fn reopen() -> i64 {
+    if _dbase > 0 { sys.munmap(_dbase, _msize) }
+    size = sys.lseek(_dfd, 0, 2)
+    if size < 512 { return -1 }
+    _msize = size
+    _dbase = sys.mmap(0, size, 1, 2, _dfd, 0)
+    if _dbase < 0 { return -2 }
+    _dpsize = be16(_dbase + 16)
+    if _dpsize == 1 { _dpsize = 65536 }
+    _dnpage = be32(_dbase + 28)
+    _ln = sys.slice_ptr(_pun[0..16])
+    return 0
+}
 
-fn page_base(pg: i64) -> i64 = _base + (pg - 1) * _psize
+pub fn page_size() -> i64 = _dpsize
+pub fn page_count() -> i64 = _dnpage
+
+fn page_base(pg: i64) -> i64 = _dbase + (pg - 1) * _dpsize
 fn header_off(pg: i64) -> i64 {
     if pg == 1 { return 100 }
     return 0
 }
+
+// Ile bajtów payloadu leży w komórce, resztę w łańcuchu stron overflow.
+// Wzór SQLite dla liścia tabeli (btree.c, fillInCell):
+//   maxLeaf = usableSize - 35,  minLeaf = (usableSize-12)*32/255 - 23
+//   P <= maxLeaf          -> całość lokalnie
+//   inaczej               -> n = minLeaf + (P-minLeaf) % (usableSize-4)
+//                            jeśli n > maxLeaf to n = minLeaf (NIE przycinanie do maxLeaf)
+// Ostatni przypadek zmierzony na plikach sqlite3 (P=4074, 4096, 4204 -> lokalnie 489).
+fn ovf_local_len(P: i64, U: i64) -> i64 {
+    maxL = U - 35
+    if P <= maxL { return P }
+    minL = ((U - 12) * 32) / 255 - 23
+    n = minL + ((P - minL) % (U - 4))
+    if n > maxL { n = minL }
+    return n
+}
+
+pub fn rec_overflowed() -> i64 = _rec_of
+
+// Wskaźnik do rekordu, który wolno odroczyć (sortowanie, GROUP BY).
+// Rekordy z overflow leżą w JEDNYM wspólnym buforze `_ofb`, więc drugi taki
+// wiersz nadpisałby pierwszy — zamiast wskaźnika zwracamy 0 i wracamy po rowid.
+pub fn pin_rec() -> i64 {
+    if _rec_of == 1 { return 0 }
+    return _crec
+}
+pub fn rec_too_big() -> i64 = _rec_big
 
 // ---- rekord: dekoduje nagłówek do tablic _stype/_coff/_csize ----
 fn decode_record(rec: i64) {
@@ -121,12 +172,11 @@ fn decode_record(rec: i64) {
     off = 0
     col = 0
     loop hp < body and col < 64 {
-        b = __mem_ld8(hp)
-        st = 0
-        if (b & 128) == 0 { st = b; hp = hp + 1 } else {
-            st = ((b & 127) << 7) | (__mem_ld8(hp + 1) & 127)
-            hp = hp + 2
-        }
+        // Typy serial to PEŁNE varinty. Wcześniej czytane były na 2 bajtach, więc
+        // kolumna >= 8192 B (typ 16384+) rozjeżdżała cały nagłówek rekordu
+        // (objaw: 100 KB tekst → `n` = 9,6e+281).
+        st = rd_varint(hp)
+        hp = hp + __mem_ld64(_ln)
         _stype[col] = st
         _coff[col] = off
         _csize[col] = ser_size(st)
@@ -186,6 +236,25 @@ pub fn col_text_raw(i: i64) -> i64 {
 }
 
 pub fn col_text_raw_len() -> i64 = _craw_len
+
+// Wskaźnik na bajty kolumny, gdy jest tekstem LUB blobem (serial >= 12).
+// BLOB-y mają typ parzysty (12, 14, ...), tekst nieparzysty (13, 15, ...).
+pub fn col_bytes_raw(i: i64) -> i64 {
+    st = _stype[i]
+    if st >= 12 {
+        _craw_len = _csize[i]
+        return _cbody + _coff[i]
+    }
+    _craw_len = 0
+    return 0
+}
+
+// 1 = kolumna to BLOB (typ parzysty >= 12)
+pub fn col_is_blob(i: i64) -> i64 {
+    st = _stype[i]
+    if st >= 12 and (st % 2) == 0 { return 1 }
+    return 0
+}
 
 // typ zadeklarowany w CREATE TABLE (0=int 1=real 2=text 3=inny)
 pub fn schema_type(i: i64) -> i64 {
@@ -331,6 +400,41 @@ pub fn cur_next() -> i64 {
             o2 = o1 + __mem_ld64(_ln)
             _crec = cp + o2
             _rowid = rowid
+            _rec_of = 0
+            _rec_big = 0
+            // ETAP 6: rekord większy niż „local payload" leży dalej w łańcuchu
+            // stron overflow (pierwsze 4 B strony to numer następnej).
+            loc = ovf_local_len(plen, _dpsize)
+            if loc < plen {
+                dst = sys.slice_ptr(_ofb[0..262144])
+                n = loc
+                if n > 262144 { n = 262144; _rec_big = 1 }
+                k = 0
+                loop k < n {
+                    __mem_st8(dst + k, __mem_ld8(_crec + k))
+                    k = k + 1
+                }
+                got = n
+                nxt = be32(_crec + loc)
+                left = plen - loc
+                loop left > 0 and nxt > 0 and got < 262144 {
+                    pb2 = page_base(nxt)
+                    take = _dpsize - 4
+                    if take > left { take = left }
+                    if take > 262144 - got { take = 262144 - got }
+                    k = 0
+                    loop k < take {
+                        __mem_st8(dst + got + k, __mem_ld8(pb2 + 4 + k))
+                        k = k + 1
+                    }
+                    got = got + take
+                    left = left - take
+                    nxt = be32(pb2)
+                }
+                if left > 0 { _rec_big = 1 }
+                _crec = dst
+                _rec_of = 1
+            }
             decode_record(_crec)
             _cni = _cni + 1
             return 1
@@ -341,7 +445,7 @@ pub fn cur_next() -> i64 {
 
 // offset nagłówka liścia (strona 1 ma +100) — trzymane osobno, bo kursor może trafić na stronę 1
 fn _cpg_hoff_cur() -> i64 {
-    if _cpbase == _base { return 100 }
+    if _cpbase == _dbase { return 100 }
     return 0
 }
 
@@ -383,7 +487,9 @@ fn text_eq_p(i: i64, np: i64, nl: i64) -> i64 {
 
 // wpisuje do _names nazwy kolumn z "CREATE TABLE x(a INTEGER, b TEXT, ...)"
 fn parse_schema(sql: i64, slen: i64) {
-    _ncol = 0
+    _dncol = 0
+    _schema_used = 0          // bez tego offsety nazw rosły z każdym load_schema()
+                              // i po ~100 instrukcjach wychodziły poza _names[1024]
     k = 0
     loop k < slen {
         if __mem_ld8(sql + k) == 40 { break }   // '('
@@ -402,10 +508,10 @@ fn parse_schema(sql: i64, slen: i64) {
             e = a
             loop e < k and __mem_ld8(sql + e) != 32 { e = e + 1 }
             ln = e - a
-            if ln > 0 and _ncol < 64 {
-                _ispk[_ncol] = 0
+            if ln > 0 and _dncol < 64 {
+                _ispk[_dncol] = 0
                 // typ zadeklarowany: pierwsza litera slowa po nazwie kolumny
-                _ctyp[_ncol] = 3
+                _ctyp[_dncol] = 3
                 t0 = e
                 loop t0 < k and __mem_ld8(sql + t0) == 32 { t0 = t0 + 1 }
                 if t0 < k {
@@ -414,34 +520,35 @@ fn parse_schema(sql: i64, slen: i64) {
                     if t0 + 1 < k { c1 = __mem_ld8(sql + t0 + 1) }
                     if c0 >= 65 and c0 <= 90 { c0 = c0 + 32 }
                     if c1 >= 65 and c1 <= 90 { c1 = c1 + 32 }
-                    if c0 == 116 or c0 == 99 or c0 == 118 { _ctyp[_ncol] = 2 }   // text/char/clob/varchar
-                    if c0 == 114 or c0 == 102 { _ctyp[_ncol] = 1 }               // real/float
-                    if c0 == 100 { _ctyp[_ncol] = 1 }                            // double/decimal
-                    if c0 == 105 { _ctyp[_ncol] = 0 }                            // int/integer
-                    if c0 == 98 { if c1 == 108 { _ctyp[_ncol] = 3 } else { _ctyp[_ncol] = 0 } }  // blob / bigint
+                    if c0 == 116 or c0 == 99 or c0 == 118 { _ctyp[_dncol] = 2 }   // text/char/clob/varchar
+                    if c0 == 114 or c0 == 102 { _ctyp[_dncol] = 1 }               // real/float
+                    if c0 == 100 { _ctyp[_dncol] = 1 }                            // double/decimal
+                    if c0 == 105 { _ctyp[_dncol] = 0 }                            // int/integer
+                    if c0 == 98 { if c1 == 108 { _ctyp[_dncol] = 3 } else { _ctyp[_dncol] = 0 } }  // blob / bigint
                 }
                 q = e
                 loop q + 7 <= k {
                     if __mem_ld8(sql + q) == 80 and __mem_ld8(sql + q + 1) == 82 and __mem_ld8(sql + q + 2) == 73 {
                         if __mem_ld8(sql + q + 3) == 77 and __mem_ld8(sql + q + 4) == 65 and __mem_ld8(sql + q + 5) == 82 and __mem_ld8(sql + q + 6) == 89 {
-                            _ispk[_ncol] = 1
+                            _ispk[_dncol] = 1
                         }
                     }
                     q = q + 1
                 }
                 slot = 0
-                loop slot < _ncol {
+                loop slot < _dncol {
                     slot = slot + 1
                 }
-                _noff[_ncol] = _schema_used
-                _nlen[_ncol] = ln
+                if _schema_used + ln > 1024 { _dncol = 0; return }
+                _noff[_dncol] = _schema_used
+                _nlen[_dncol] = ln
                 i = 0
                 loop i < ln {
                     __mem_st8(sys.slice_ptr(_names[0..1024]) + _schema_used + i, __mem_ld8(sql + a + i))
                     i = i + 1
                 }
                 _schema_used = _schema_used + ln
-                _ncol = _ncol + 1
+                _dncol = _dncol + 1
             }
             start = k + 1
         }
@@ -450,7 +557,7 @@ fn parse_schema(sql: i64, slen: i64) {
 }
 
 
-pub fn schema_cols() -> i64 = _ncol
+pub fn schema_cols() -> i64 = _dncol
 
 // wypisuje nazwę kolumny i na fd
 pub fn schema_name(i: i64, dst: i64, cap: i64) -> i64 {
@@ -490,7 +597,7 @@ pub fn table_p(np: i64, nl: i64) -> i64 {
 pub fn table_root() -> i64 = _t_root
 pub fn table_sql() -> i64 = _t_sql
 pub fn table_sql_len() -> i64 = _t_sqllen
-pub fn load_schema() -> i64 { parse_schema(_t_sql, _t_sqllen); return _ncol }
+pub fn load_schema() -> i64 { parse_schema(_t_sql, _t_sqllen); return _dncol }
 
 // ================= INDEKSY (strony 0x02 / 0x0A) =================
 // Wpis indeksu to rekord: kolumny indeksu + rowid tabeli jako ostatnie pole.
@@ -621,7 +728,7 @@ pub fn idx_next() -> i64 {
 }
 
 fn idx_page_hoff_by_pb(pb: i64) -> i64 {
-    if pb == _base { return 100 }
+    if pb == _dbase { return 100 }
     return 0
 }
 

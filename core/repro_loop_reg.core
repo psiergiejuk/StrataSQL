@@ -1,0 +1,45 @@
+// repro_loop_reg.core — reproduktor BUG #2 z docs/BUGS-STRATA.md.
+//
+// Pętla, której WARUNEK woła funkcję z innego modułu, gubiła lokalny licznik:
+// kompilator promował `c` do rejestru (bo w CIELE pętli nie było wywołań),
+// a wywołanie w warunku ten rejestr niszczyło — 10 iteracji dawało `c = 4`.
+// Po naprawie (skanowanie warunku w `loop_reg_enter`) wynik jest poprawny.
+//
+// Oczekiwane wyjście: 10 / 300 / 100
+import std.sys
+import bt
+import db
+import wr
+
+var _rl_pos: i64
+var _rl_lim: i64
+
+fn _rl_step() -> i64 {
+    _rl_pos = _rl_pos + 1
+    return 1
+}
+
+fn _rl_next() -> i64 {
+    if _rl_pos >= _rl_lim { return 0 }
+    _rl_step()
+    _rl_step()
+    _rl_step()
+    return 1
+}
+
+fn _rl_reset(n: i64) {
+    _rl_pos = 0
+    _rl_lim = n
+    return 0
+}
+
+_rl_reset(30)
+c = 0
+loop _rl_next() == 1 { c = c + 1 }
+print(c)
+print(_rl_pos)
+
+_rl_reset(300)
+d = 0
+loop _rl_next() == 1 { d = d + 1 }
+print(d)

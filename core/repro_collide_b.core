@@ -1,0 +1,10 @@
+// repro_collide_b.core — część reproduktora BUG #8.
+// Ten moduł trzyma BUFOR BAJTÓW pod tą samą nazwą globalną `_col`.
+buf _col[64]
+
+fn b_fill() {
+    i = 0
+    loop i < 64 { __mem_st8(sys.slice_ptr(_col[0..64]) + i, 0); i = i + 1 }
+    __mem_st8(sys.slice_ptr(_col[0..64]), 64)
+    return 0
+}

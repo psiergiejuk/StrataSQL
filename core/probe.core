@@ -1,0 +1,8 @@
+import std.sys
+import std.os
+import sql
+path = os.argv(1)
+rc = sql.open_rw(path)
+print(rc)
+q = "SELECT count(*) FROM t"
+print(sql.run_query(sys.slice_ptr(q), q.len))

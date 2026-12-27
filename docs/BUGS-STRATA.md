@@ -35,7 +35,15 @@ daje dokładny wynik.
 
 ---
 
-## 2. Lokalna zmienna w pętli `loop <wywołanie z innego modułu> == 1` jest niszczona ⚠️ OTWARTE
+## 2. Lokalna zmienna w pętli `loop <wywołanie z innego modułu> == 1` jest niszczona ✅ NAPRAWIONE (`bf4ae00`)
+
+**Naprawa:** `compiler/src/36_loop_opt.core`, `loop_reg_enter` skanował tylko
+**ciało** pętli, a warunek wykonuje się przed *każdą* iteracją. Teraz skanuje też
+`start_tok..end_tok` warunku i wyłącza promocję lokalnej do rejestru, gdy jest
+w nim wywołanie nie-inline (albo `match/buf/table/print/fmt/os`/slicevar).
+Regresja: `make repro` (`tools/check_repro.py`, `core/repro_loop_reg.core`)
+oczekuje `10` / `30` / `100`. Po naprawie usunięto obejście `_probe_n`
+z `core/sql.core`.
 
 **Reproduktor w repo:** `core/index_cursor_check.core` (wymaga `db.core`, `make repro`).
 
@@ -139,3 +147,158 @@ je widział, ale `val` było zawsze `0.0`.
 — skalowanie przez potęgi dwójki jest dokładne, bo zmienia tylko wykładnik. Sprawdzone na
 `1000.0`, `1.5`, `2.25`, `0.5`, `1.0` i `0.1` (to ostatnie daje `3f b9 99 99 99 99 99 9a`,
 czyli pełną, niezaokrągloną mantysę).
+
+---
+
+## 6. Nadmiarowy `}` jest przyjmowany bez błędu — i daje crasującą binarkę  🔴 OTWARTE
+
+**Reproduktor w repo:** `core/repro_braces.core`
+
+```
+$ strata build core/repro_braces.core -o /tmp/rb
+warning: fn 'main' is declared but never called [...] [W1001]
+$ echo $?
+0
+```
+
+W pliku jest `fn main() { ... }` i **jeszcze jeden** `}` na końcu. Brakujący nawias
+kompilator zgłasza poprawnie (`expected '}', got end of file`), nadmiarowy — nie.
+
+**Jak to wyszło (etap 5.4).** Przy usuwaniu linii diagnostycznych z `core/sql.core`
+filtr zjadł linię `loop i < _rn {` i zostawił osierocony `}`: **703 `{` na 704 `}`**
+w module 2700 linii. Kompilator zbudował `sqlsh` bez ostrzeżenia, a program padał
+SIGSEGV (kod 139) w losowym miejscu. Zostało to zdiagnozowane jako błąd *mojego*
+filtra dopiero po porównaniu z kopią `core/sql.core` — czyli strata czasu, której
+dałoby się uniknąć jednym komunikatem kompilatora.
+
+**Zasada robocza:** po każdej automatycznej edycji `.core` liczyć bilans nawiasów
+(`s.count("{") == s.count("}")`) i puszczać tani smoke-test (`build/probe`).
+
+---
+
+## 7. Blok `{ ... }` bez nagłówka zakłada własny zakres — i gubi zmienne z zewnątrz  ⚠️ PUŁAPKA
+
+```
+fn f() {
+    x = 1
+    {
+        x = 2
+    }
+    print(x)      // error: undeclared variable 'x' [E2001]
+}
+```
+
+Nie jest to błąd pamięci, ale pułapka: blok „gubi" zmienną zadeklarowaną wyżej,
+a przypisanie wewnątrz tworzy nową. W praktyce lepiej nie używać samotnych `{ }`
+jako grup; w etapie 5.4 taka grupa w `core/sql.core` dała dodatkowo crasującą
+binarkę (`{` bez nagłówka po `if` — po zamianie na `if 1 == 1 {` problem zniknął).
+
+---
+
+## 8. `var`/`buf` z różnych modułów trafiają w JEDEN symbol — cicha korupcja danych  ✅ NAPRAWIONE (`bf4ae00`)
+
+**Naprawa:** `parse_var_decl` / `parse_buf_decl` zgłaszają teraz `E2010 duplicate
+module-level data name`, gdy nazwa już istnieje w przestrzeni nazw programu
+(`var` i `buf` dzielą ją wspólnie). Reproduktor jest **odrzucany przy kompilacji**
+zamiast liczyć `0`. Kolizja siedziała też w toolchainie (`_st_digits` w
+`tools/strata_dev.core` i `tools/strata_cli.core`) — przemianowana na `_dv_st_digits`.
+Regresja: `tools/check_repro.py` + `make check-names`.
+
+**Reproduktor w repo:** `core/repro_collide.core` (+ `core/repro_collide_a.core`, `core/repro_collide_b.core`)
+
+```
+$ strata run core/repro_collide.core
+1002000
+0          <-- powinno być 1002000
+```
+
+`repro_collide_a.core` ma `var _col: [4]f64`, `repro_collide_b.core` — `buf _col[64]`.
+Po `b_fill()` (zapis 64 bajtów przez `__mem_st8`) tablica z modułu A jest **wyzerowana**:
+obie deklaracje wskazują tę samą pamięć. Kompilator nie zgłasza ani błędu, ani ostrzeżenia.
+
+Funkcje są bezpieczne — `fn` jest kwalifikowana nazwą modułu:
+
+```
+$ strata run core/repro_collide.core     # ra.twice(10) i rb.twice(10)
+20
+30
+```
+
+czyli problem dotyczy wyłącznie danych na poziomie 0 (`var`, `buf`).
+
+**Jak to wyszło (etap 5.4).** `core/sql.core` trzymał hash grup w `buf _ht[917504]`,
+a `core/bt.core` cache stron w `var _ht: [16384]i64` (131 072 B). Zapis do hash-mapy
+niszczył cache stron — stąd SIGSEGV w `./build/q` **zależny od rozmiaru niepowiązanych
+globali**: `buf _pad[1]`/`[64]` przesuwał układ i wywalał program, `[128+]` „leczył”.
+To był objaw maskujący, nie przyczyna; tydzień zszedł na szukanie go w zmianach 5.4.
+
+**Obejście w projekcie:** każdy global ma prefiks modułu —
+`sql.core`: `_ght`, `_wob`, `_qsrc`; `bt.core`: `_btf8`; `db.core`: `_dbf8`;
+`scan.core`: `_scf8`, `_scpun`. Pilnuje tego `make check-names`
+(`tools/check_names.py`, liczy kolizje **per binarka** — domknięcie importów —
+bo ta sama nazwa w dwóch programach jest tylko kwestią stylu). Stan: **0 kolizji**.
+
+**Do zgłoszenia w STRATA:** kompilator powinien albo prefiksować dane nazwą modułu,
+albo odrzucać duplikat na etapie linkowania („duplicate global `_col`: ra.core, rb.core").
+
+---
+
+## 9. ~~Duża nowa funkcja w module psuje stałe `f64(...)`~~ — WYCOFANE (fałszywy alarm)
+
+**Nie ma tu błędu kompilatora.** Wpis zostaje jako lekcja, bo kosztował kilka godzin
+i pokazuje, jak łatwo pomylić własny błąd z błędem narzędzia.
+
+**Co zaobserwowałem.** Po dodaniu nowego formattera `REAL` do `core/sql.core`:
+
+```
+wsay("C="); wf6(f64(2500)); wsay("\n")     ->  C=250000.0
+wsay("C="); wf6(f64(1999)); wsay("\n")     ->  C=1999.0
+```
+
+Wzór wyglądał regularnie (`k × 10^(liczba zer końcowych)`), więc uznałem, że
+kompilator źle składa stałe. Wykluczyłem rozmiar stałych, liczbę globali, rozmiar
+funkcji, stałą `2^53`… i nie sprawdziłem rzeczy najprostszej: **`wf6` to ten sam
+formatter, który właśnie debugowałem**. Wypisywał „250000" nie dlatego, że dostał
+`250000`, tylko dlatego, że sam dublował zera w części całkowitej (patrz niżej).
+
+**Co było naprawdę.** W `wf6` gałąź dla `E >= 0` drukowała `E+1` cyfr z okna
+(część z nich to były śmieci za obciętą mantysą), a druga pętla dopisywała jeszcze
+zera-padding — więc liczba z zerami na końcu mantysy wychodziła `×10^z`:
+
+```strata
+// źle:                             // dobrze:
+loop i <= E { oc(48 + ld8(kp+i)) }  loop i <= E {
+loop i > cnt { oc(48); i = i-1 }        if i < cnt { oc(48 + ld8(kp+i)) } else { oc(48) }
+                                    }
+```
+
+Poprawka: jedna pętla, a zero wolno dopisać **tylko** za ostatnią cyfrą mantysy.
+Po niej 199 996 z 200 000 wierszy `bench.db` wypisuje się identycznie jak w sqlite3,
+a pozostałe 4 różnice to odchyłki samego sqlite3 (patrz `tools/check_real.py`).
+
+**Wniosek do zapamiętania:** wartość diagnostyczną trzeba wypisywać **niezależnym**
+kanałem (np. `wi(i64(...))` na cyfrach albo porównanie z `.dump` przez `sqlite3`).
+Wypis przez funkcję, którą się właśnie sprawdza, daje dokładnie ten sam objaw
+co błąd, którego szukamy.
+
+## 10. `DELETE` na >65 536 wierszy gubił dane — osierocone poddrzewa w `unlink_empty` ✅ NAPRAWIONE (5.5b)
+
+**Objaw:** `DELETE FROM t WHERE id > 100000` na 200 000 wierszy kończył się
+`ERR DELETE: bt.delete_row = -1` i wycofaniem całej instrukcji; `DELETE FROM t
+WHERE id > 0` zostawiał szczątki i psuł indeks (`wrong # of entries`).
+
+**Przyczyna:** `unlink_empty()` (etap 5.3) odlinkowywał pusty liść, ale gdy
+rodzic tracił ostatnią komórkę, jego jedyne dziecko zostawało osierocone —
+drzewo wskazywało zwolnioną stronę, a poddrzewo znikało z zasięgu. Korzeń
+mógł dodatkowo trafić do freelisty (jego numer trzyma schemat w stronie 1),
+a separatory węzłów drzewa tabeli nie były naprawiane w górę po utracie
+skrajnie prawej komórki.
+
+**Naprawa:** podmiana wskaźnika na ocalałe dziecko zamiast osierocenia,
+zwijanie korzenia (treść dziecka → strona korzenia), korzeń nigdy nie jest
+zwalniany, naprawa separatorów w górę; przy podmianie komórka z kluczem
+zostaje, więc nie wolno jej klucza wstawiać ponownie (inaczej duplikat wpisu).
+
+**Regresja:** `make check-mass` (2 i 3 porcje, kasowanie wszystkiego,
+`UPDATE 191k + DELETE 20k`) — porównanie z sqlite3, `integrity_check`
+i licznik wpisów w indeksie.

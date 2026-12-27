@@ -30,6 +30,47 @@ QUERIES = [
     "SELECT cat, count(*), sum(n), min(n), max(n), avg(n) FROM t GROUP BY cat",
     "SELECT n, count(*), sum(val) FROM t GROUP BY n",
     "SELECT id, name FROM t WHERE id >= 199998",   # blad: nie ma kolumny name
+    # `!=` to w SQLite to samo co `<>`; wcześniej tokenizer nie znał `!`
+    "SELECT count(*) FROM t WHERE id != 5",
+    "SELECT count(*) FROM t WHERE id <> 5",
+    "SELECT id, n FROM t WHERE n != 999 ORDER BY id DESC LIMIT 4",
+    # ORDER BY rowid/id DESC: wcześniej wynik szedł rosnąco (cicho błędny)
+    "SELECT id FROM t ORDER BY id DESC LIMIT 4",
+    "SELECT id FROM t ORDER BY rowid DESC LIMIT 4",
+    # etap 7: DISTINCT, IN, LIKE 'prefiks%', LIMIT n OFFSET m, LIMIT przy GROUP BY
+    "SELECT id FROM t ORDER BY id LIMIT 3 OFFSET 2",
+    "SELECT id FROM t ORDER BY id DESC LIMIT 2, 3",
+    "SELECT DISTINCT cat FROM t ORDER BY cat",
+    "SELECT DISTINCT n FROM t WHERE n >= 995",
+    "SELECT DISTINCT cat, n FROM t WHERE n >= 999 ORDER BY n",
+    "SELECT DISTINCT val FROM t WHERE n >= 999 ORDER BY val DESC LIMIT 5",
+    "SELECT count(*) FROM t WHERE n IN (995, 996, 1000)",
+    "SELECT id, n FROM t WHERE id IN (1, 5, 199999) ORDER BY id",
+    "SELECT cat, count(*) FROM t WHERE cat IN ('cat1', 'cat2') GROUP BY cat",
+    "SELECT cat, count(*) FROM t WHERE cat LIKE 'cat1%' GROUP BY cat",
+    "SELECT count(*) FROM t WHERE cat NOT LIKE 'cat1%'",
+    "SELECT n, count(*) FROM t WHERE n >= 995 GROUP BY n LIMIT 3",
+    "SELECT n, count(*) FROM t WHERE n >= 995 GROUP BY n LIMIT 2 OFFSET 1",
+    # etap 8: HAVING — warunki na agregatach (także agregat nieobecny w SELECT)
+    "SELECT cat, count(*) FROM t GROUP BY cat HAVING count(*) > 2222",
+    "SELECT cat FROM t GROUP BY cat HAVING count(n) > 2222",
+    "SELECT cat, sum(n) FROM t GROUP BY cat HAVING sum(n) > 1110000",
+    "SELECT cat, avg(val) FROM t GROUP BY cat HAVING avg(val) > 500",
+    "SELECT n, count(*) FROM t WHERE n >= 995 GROUP BY n HAVING count(*) > 210 LIMIT 2",
+    "SELECT cat, min(n), max(n) FROM t GROUP BY cat HAVING max(n) >= 1000 AND min(n) < 5",
+    "SELECT count(*) FROM t HAVING count(*) > 5",
+    "SELECT count(*) FROM t HAVING count(*) > 500000",
+    "SELECT cat, count(*), sum(n), min(n), max(n), avg(n) FROM t GROUP BY cat HAVING min(n) < 3",
+]
+
+
+# Zapytania, w których StrataSQL ma JAWNIE odmówić, a sqlite3 liczy — porównanie
+# „czy wynik jest ten sam" nie ma tu sensu, ale cicha bzdura (0 zamiast tekstu)
+# jest gorsza niż komunikat, więc pilnujemy, że odmowa nie zniknęła.
+EXPECT_ERR = [
+    "SELECT min(cat) FROM t",
+    "SELECT max(cat) FROM t",
+    "SELECT cat, max(cat) FROM t GROUP BY cat",
 ]
 
 
@@ -90,7 +131,7 @@ def main():
 
     # baza musi trafić do OBU stron — bez tego porównujemy sqlite3 na innej bazie
     # niż czyta StrataSQL (błąd utajony od etapu 2, wyszedł dopiero przy check-ins)
-    out = subprocess.run(["taskset", "-c", args.cpu, args.bin, args.db], capture_output=True, text=True).stdout
+    out = subprocess.run(["taskset", "-c", args.cpu, args.bin, args.db], capture_output=True, text=True, errors="replace").stdout
     blocks, cur = {}, None
     for ln in out.split("\n"):
         if ln.startswith("# "):
@@ -103,8 +144,16 @@ def main():
 
     ok = bad = 0
     con = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
-    for q in QUERIES:
+    for q in EXPECT_ERR + QUERIES:
         got = blocks.get(q)
+        if q in EXPECT_ERR:
+            if got and got[0][0] == "ERR":
+                print(f"OK*   {q}  (jawna odmowa: {got[0][1][:60]})")
+                ok += 1
+            else:
+                print(f"FAIL  {q}  (oczekiwano jawnej odmowy, a jest wynik)")
+                bad += 1
+            continue
         if got is None:
             print(f"BRAK  {q}")
             bad += 1

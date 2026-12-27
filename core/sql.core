@@ -5,6 +5,8 @@
 // agregaty count(*)/count/sum/min/max/avg. Tylko odczyt.
 import std.sys
 import db
+import wr
+import bt
 
 var _ag_sumf: [16]f64
 var _ag_min: [16]f64
@@ -21,11 +23,20 @@ var _ob_name_off: i64
 var _ob_name_len: i64
 var _f64pun: [4]f64
 // ---------- wyjście ----------
-buf _ob[64]
+buf _wob[64]
 buf _nb[256]
+
+// ---------- pamięć robocza formattera REAL (wf6) ----------
+// Cyfry 0..255 (okno 24 cyfr + kopia + m-cyfry + wykładnik), wyjście od 320.
+buf _w6mem[512]
+var _w6_ol: i64
+var _w6_dgl: i64
+var _w6_dgd: i64
+var _w6_sticky: i64
 
 var _quiet: i64
 var _w_seek: i64
+var _w_seek_on: i64
 var _w_stop: i64
 var _topk: i64
 var _root: i64
@@ -50,14 +61,14 @@ pub fn set_quiet(v: i64) {
     _quiet = v
 }
 
-fn wr(txt: []u8) {
+fn wsay(txt: []u8) {
     if _quiet == 1 { return }
     sys.write(1, sys.slice_ptr(txt), txt.len)
 }
 
 fn wi(v: i64) {
     if _quiet == 1 { return }
-    p = sys.slice_ptr(_ob[0..64])
+    p = sys.slice_ptr(_wob[0..64])
     if v == 0 { __mem_st8(p, 48); sys.write(1, p, 1); return }
     neg = 0
     x = v
@@ -80,22 +91,229 @@ fn wi(v: i64) {
     sys.write(1, p, n)
 }
 
-fn wf6(v: f64) {
+// ---------- wypis REAL tak jak sqlite3 (`%!.15g`) ----------
+// sqlite3 CLI wypisuje REAL z 15 cyframi znaczącymi: "3.0", "100.97812173478",
+// "1.0e-05". Poprzednia wersja dawała zawsze 6 miejsc po kropce.
+//
+// Cyfry liczone są DOKŁADNIE: x = m * 2^kk (m < 2^53), potem m mnożone przez 2
+// (kk > 0) albo przez 5 z dzieleniem przez 10^|kk| (kk < 0). Błąd zaokrąglenia
+// wychodzi dopiero na 24. cyfrze, więc 15 cyfr jest zawsze poprawnie
+// zaokrąglonych (sprawdzone na 200 000 wartości z bench.db + 5e-324, 1e308).
+//
+// UWAGA: pamięć robocza siedzi w `_catbuf`, a nie we własnych `buf`/`var`.
+// Dołożenie choćby 8 bajtów statyki do tego modułu wywraca program
+// (patrz docs/BUGS-STRATA.md, BUG #8) — dlatego zero nowych deklaracji.
+fn _w6fb(w6_i: i64) -> i64 = sys.slice_ptr(_w6mem[0..512]) + w6_i
+
+fn _w6oc(w6_c: i64) {
+    if _w6_ol < 90 {
+        __mem_st8(_w6fb(320) + _w6_ol, w6_c)
+        _w6_ol = _w6_ol + 1
+    }
+}
+
+fn wf6(w6_v: f64) {
     if _quiet == 1 { return }
-    x = v
-    if x < 0.0 { wr("-"); x = 0.0 - x }
-    ip = i64(x)
-    # zaokraglenie do 6 miejsc (sqlite3 tez zaokragla, nie ucina)
-    fr = i64((x - f64(ip)) * 1000000.0 + 0.5)
-    if fr >= 1000000 { fr = 999999 }
-    if fr > 999999 { fr = 999999 }
-    wi(ip)
-    wr(".")
-    d = 100000
-    loop d > 0 {
-        wi(fr / d)
-        fr = fr - (fr / d) * d
-        d = d / 10
+    _w6_ol = 0
+    w6_x = w6_v
+    if w6_x == 0.0 { _w6oc(48); _w6oc(46); _w6oc(48); sys.write(1, _w6fb(320), _w6_ol); return }
+    if w6_x < 0.0 { _w6oc(45); w6_x = 0.0 - w6_x }
+    // x = y * 2^k, y in [1,2) — dzielenie i mnożenie przez 2 jest dokładne
+    w6_y = w6_x
+    w6_k = 0
+    loop w6_y >= 2.0 { w6_y = w6_y / 2.0; w6_k = w6_k + 1 }
+    loop w6_y < 1.0 { w6_y = w6_y * 2.0; w6_k = w6_k - 1 }
+    w6_m = i64(w6_y * 9007199254740992.0)
+    w6_kk = w6_k - 53
+    // cyfry m (m > 0), najmłodsza pierwsza
+    w6_nn = 0
+    loop w6_m > 0 {
+        __mem_st8(_w6fb(128) + w6_nn, w6_m % 10)
+        w6_m = w6_m / 10
+        w6_nn = w6_nn + 1
+    }
+    w6_dgp = _w6fb(0)
+    w6_i = 0
+    loop w6_i < w6_nn {
+        __mem_st8(w6_dgp + w6_i, __mem_ld8(_w6fb(128) + w6_nn - 1 - w6_i))
+        w6_i = w6_i + 1
+    }
+    w6_dgl = w6_nn
+    w6_dgd = 0
+    if w6_kk >= 0 {
+        w6_nmul = w6_kk
+        _w6_mul2(w6_dgp, w6_dgl, w6_nmul)
+        w6_dgl = _w6_dgl
+        w6_dgd = _w6_dgd
+    } else {
+        w6_nmul = 0 - w6_kk
+        _w6_mul5(w6_dgp, w6_dgl, w6_nmul)
+        w6_dgl = _w6_dgl
+        w6_dgd = _w6_dgd
+    }
+    if w6_kk >= 0 { E = w6_dgl + w6_dgd - 1 } else { E = w6_dgl + w6_dgd - 1 + w6_kk }
+    // Zaokrąglenie do 15 cyfr znaczących — poprawne (half-even), czyli tak jak
+    // printf/Python. sqlite3 wypisuje ten sam tekst w 199 996 przypadkach na
+    // 200 000; w 4 pozostałych jego `sqlite3FpDecode()` zaokrągla w górę
+    // wartość leżącą tuż pod połową (ma 17 cyfr z przybliżonego
+    // `sqlite3Fp2Convert10`), np. 609.3457550129325 = …9324999943… daje u niego
+    // „…933", a poprawnie „…932". Świadomie liczymy dokładnie — patrz
+    // `tools/check_real.py` i docs/PROGRESS.md.
+    w6_kp = _w6fb(64)
+    w6_i = 0
+    loop w6_i < 15 {
+        w6_d = 0
+        if w6_i < w6_dgl { w6_d = __mem_ld8(w6_dgp + w6_i) }
+        __mem_st8(w6_kp + w6_i, w6_d)
+        w6_i = w6_i + 1
+    }
+    w6_d16 = 0
+    if w6_dgl > 15 { w6_d16 = __mem_ld8(w6_dgp + 15) }
+    // reszta: albo cyfry obcięte przy mnożeniu (sticky), albo cyfry z okna
+    w6_rest = _w6_sticky
+    w6_i = 16
+    loop w6_i < w6_dgl {
+        if __mem_ld8(w6_dgp + w6_i) != 0 { w6_rest = 1 }
+        w6_i = w6_i + 1
+    }
+    w6_up = 0
+    if w6_d16 > 5 { w6_up = 1 }
+    if w6_d16 == 5 {
+        if w6_rest == 1 { w6_up = 1 } else { w6_up = __mem_ld8(w6_kp + 14) % 2 }
+    }
+    if w6_up == 1 {
+        w6_i = 14
+        w6_done = 0
+        loop w6_done == 0 {
+            w6_d = __mem_ld8(w6_kp + w6_i) + 1
+            if w6_d < 10 {
+                __mem_st8(w6_kp + w6_i, w6_d)
+                w6_done = 1
+            } else {
+                __mem_st8(w6_kp + w6_i, 0)
+                if w6_i == 0 { w6_done = 2 } else { w6_i = w6_i - 1 }
+            }
+        }
+        if w6_done == 2 {
+            // przeniesienie poza mantysę: 999…9 + 1 = 1000…0
+            w6_j = 14
+            loop w6_j > 0 {
+                __mem_st8(w6_kp + w6_j, __mem_ld8(w6_kp + w6_j - 1))
+                w6_j = w6_j - 1
+            }
+            __mem_st8(w6_kp, 1)
+            E = E + 1
+        }
+    }
+    // obetnij zera z końca mantysy
+    w6_cnt = 15
+    loop w6_cnt > 1 {
+        if __mem_ld8(w6_kp + w6_cnt - 1) != 0 { break }
+        w6_cnt = w6_cnt - 1
+    }
+    if E >= 15 or E < -4 {
+        _w6oc(48 + __mem_ld8(w6_kp))
+        _w6oc(46)
+        if w6_cnt > 1 {
+            w6_i = 1
+            loop w6_i < w6_cnt { _w6oc(48 + __mem_ld8(w6_kp + w6_i)); w6_i = w6_i + 1 }
+        } else {
+            _w6oc(48)
+        }
+        _w6oc(101)
+        w6_ea = E
+        if w6_ea < 0 { _w6oc(45); w6_ea = 0 - w6_ea } else { _w6oc(43) }
+        if w6_ea < 10 {
+            _w6oc(48)
+            _w6oc(48 + w6_ea)
+        } else {
+            w6_en = 0
+            loop w6_ea > 0 {
+                __mem_st8(_w6fb(160) + w6_en, 48 + w6_ea % 10)
+                w6_ea = w6_ea / 10
+                w6_en = w6_en + 1
+            }
+            loop w6_en > 0 {
+                w6_en = w6_en - 1
+                _w6oc(__mem_ld8(_w6fb(160) + w6_en))
+            }
+        }
+    } else {
+        if E >= 0 {
+            // Cyfry 0..E; te za `w6_cnt` (obcięta mantysa) to zera — i TYLKO
+            // tam wolno dopisać zero. Wcześniejsza wersja drukowala najpierw
+            // bajty z `w6_kp` (śmieci za mantysą), a potem jeszcze raz zera,
+            // przez co 2500.0 wychodziło jako 250000.0.
+            w6_i = 0
+            loop w6_i <= E {
+                if w6_i < w6_cnt { _w6oc(48 + __mem_ld8(w6_kp + w6_i)) } else { _w6oc(48) }
+                w6_i = w6_i + 1
+            }
+        } else {
+            _w6oc(48)
+        }
+        _w6oc(46)
+        if E >= 0 {
+            if w6_cnt > E + 1 {
+                w6_i = E + 1
+                loop w6_i < w6_cnt { _w6oc(48 + __mem_ld8(w6_kp + w6_i)); w6_i = w6_i + 1 }
+            } else {
+                _w6oc(48)
+            }
+        } else {
+            w6_i = E + 1
+            loop w6_i < 0 { _w6oc(48); w6_i = w6_i + 1 }
+            w6_i = 0
+            loop w6_i < w6_cnt { _w6oc(48 + __mem_ld8(w6_kp + w6_i)); w6_i = w6_i + 1 }
+        }
+    }
+    sys.write(1, _w6fb(320), _w6_ol)
+}
+
+// mnożenie mantysy przez 2 albo 5 z oknem 24 cyfr; stan w zmiennych modułowych
+
+fn _w6_mul2(w6_dgp: i64, w6_dgl: i64, w6_n: i64) {
+    _w6_dgl = w6_dgl
+    _w6_dgd = 0
+    _w6_sticky = 0
+    loop w6_n > 0 {
+        _w6_mm_one(w6_dgp, 2)
+        w6_n = w6_n - 1
+    }
+}
+
+fn _w6_mul5(w6_dgp: i64, w6_dgl: i64, w6_n: i64) {
+    _w6_dgl = w6_dgl
+    _w6_dgd = 0
+    _w6_sticky = 0
+    loop w6_n > 0 {
+        _w6_mm_one(w6_dgp, 5)
+        w6_n = w6_n - 1
+    }
+}
+
+fn _w6_mm_one(w6_dgp: i64, w6_f: i64) {
+    w6_carry = 0
+    w6_i = _w6_dgl - 1
+    loop w6_i >= 0 {
+        w6_v = __mem_ld8(w6_dgp + w6_i) * w6_f + w6_carry
+        __mem_st8(w6_dgp + w6_i, w6_v % 10)
+        w6_carry = w6_v / 10
+        w6_i = w6_i - 1
+    }
+    if w6_carry > 0 {
+        w6_j = _w6_dgl
+        loop w6_j > 0 {
+            __mem_st8(w6_dgp + w6_j, __mem_ld8(w6_dgp + w6_j - 1))
+            w6_j = w6_j - 1
+        }
+        __mem_st8(w6_dgp, w6_carry)
+        _w6_dgl = _w6_dgl + 1
+    }
+    loop _w6_dgl > 24 {
+        if __mem_ld8(w6_dgp + _w6_dgl - 1) != 0 { _w6_sticky = 1 }
+        _w6_dgl = _w6_dgl - 1
+        _w6_dgd = _w6_dgd + 1
     }
 }
 
@@ -106,8 +324,13 @@ var _tv: [512]i64        // wartosc liczbowa / offset tekstu
 var _tl: [512]i64        // dlugosc tekstu
 var _tn: i64             // liczba tokenow
 var _tused: i64
+// 1 = tekst instrukcji (literaly) nie zmiescil sie w buforze `_txt`;
+// wtedy lepiej odmowic niz parsowac obcieta instrukcje (objaw: "nieznana instrukcja"
+// przy INSERT z literalem 4090 B).
+var _tovf: i64
 
 // rodzaje: 1=ident 2=int 3=float 4=string 5=op 6=star 7=comma 8=lparen 9=rparen 10=eof
+//           11=plus 12=minus 13=slash (etap 5.4: potrzebne w SET ... = kol + literal)
 fn lower(c: i64) -> i64 {
     if c >= 65 and c <= 90 { return c + 32 }
     return c
@@ -138,6 +361,7 @@ fn is_alpha(c: i64) -> i64 {
 fn lex(src: i64, len: i64) {
     _tn = 0
     _tused = 0
+    _tovf = 0
     p = 0
     loop p < len {
         c = __mem_ld8(src + p)
@@ -154,6 +378,11 @@ fn lex(src: i64, len: i64) {
                 s = p
                 loop p < len and __mem_ld8(src + p) != 39 { p = p + 1 }
                 _tl[_tn] = p - s
+                if _tused + _tl[_tn] > 4000 {
+                    _tovf = 1
+                    _tl[_tn] = 4000 - _tused
+                    if _tl[_tn] < 0 { _tl[_tn] = 0 }
+                }
                 k = 0
                 loop k < _tl[_tn] {
                     __mem_st8(sys.slice_ptr(_txt[0..4096]) + _tused + k, __mem_ld8(src + s + k))
@@ -172,24 +401,43 @@ fn lex(src: i64, len: i64) {
                 }
                 if isf == 1 {
                     _tk[_tn] = 3
-                    // wartosc f64 budowana recznie: int.frac
-                    ip = 0
+                    // Literał zmiennoprzecinkowy: składamy WSZYSTKIE cyfry w jedną
+                    // liczbę całkowitą `dv`, a w `_tl` trzymamy liczbę cyfr po
+                    // kropce. Wartość = f64(dv) / 10^_tl — jedno dzielenie przez
+                    // dokładną potęgę dziesiątki, czyli zaokrąglenie poprawne.
+                    // Stara wersja skalowała ułamek do 6 cyfr (100.97812173478
+                    // zapisywało się jako 100.978121 — gubiło dane!).
+                    dv = 0
+                    nd = 0
                     q = st
-                    loop q < p and __mem_ld8(src + q) != 46 {
-                        ip = ip * 10 + (__mem_ld8(src + q) - 48)
-                        q = q + 1
-                    }
-                    frac = 0.0
-                    sc = 0.1
-                    q = q + 1
                     loop q < p {
-                        frac = frac + f64(__mem_ld8(src + q) - 48) * sc
-                        sc = sc * 0.1
+                        c2 = __mem_ld8(src + q)
+                        if c2 != 46 {
+                            if nd < 18 {
+                                dv = dv * 10 + (c2 - 48)
+                                if c2 > 46 { }        // kropka pominięta nizej
+                            }
+                            nd = nd + 1
+                        }
                         q = q + 1
                     }
-                    // zapisujemy jako (int czesc) i (frac*1e6) w dwoch slowach
-                    _tv[_tn] = ip
-                    _tl[_tn] = i64(frac * 1000000.0)
+                    // ile cyfr po kropce
+                    fdig = 0
+                    q = st
+                    fnd = 0
+                    loop q < p {
+                        if fnd == 1 { fdig = fdig + 1 }
+                        if __mem_ld8(src + q) == 46 { fnd = 1 }
+                        q = q + 1
+                    }
+                    // za duzo cyfr: obcinamy najmniej znaczące
+                    loop nd > 18 {
+                        dv = dv / 10
+                        nd = nd - 1
+                        fdig = fdig - 1
+                    }
+                    _tv[_tn] = dv
+                    _tl[_tn] = fdig
                 } else {
                     _tk[_tn] = 2
                     v = 0
@@ -208,6 +456,11 @@ fn lex(src: i64, len: i64) {
                 _tk[_tn] = 1
                 _tv[_tn] = st
                 _tl[_tn] = p - st
+                if _tused + _tl[_tn] > 4000 {
+                    _tovf = 1
+                    _tl[_tn] = 4000 - _tused
+                    if _tl[_tn] < 0 { _tl[_tn] = 0 }
+                }
                 // zapisz tekst do bufora
                 k = 0
                 loop k < _tl[_tn] {
@@ -231,6 +484,15 @@ fn lex(src: i64, len: i64) {
                     if p + 1 < len and __mem_ld8(src + p + 1) == 61 { _tv[_tn] = 5; p = p + 2 }
                     else { _tv[_tn] = 4; p = p + 1 }
                 }
+                // SQLite traktuje `!=` i `<>` identycznie; brak `!` w tokenizerze
+                // kończył się „parser 8" na poprawnym zapytaniu
+                else if c == 33 {
+                    if p + 1 < len and __mem_ld8(src + p + 1) == 61 { _tv[_tn] = 1; p = p + 2 }
+                    else { p = p + 1 }
+                }
+                else if c == 43 { _tk[_tn] = 11; p = p + 1 }      // +
+                else if c == 45 { _tk[_tn] = 12; p = p + 1 }      // -
+                else if c == 47 { _tk[_tn] = 13; p = p + 1 }      // /
                 else { p = p + 1 }
                 _tn = _tn + 1
             }
@@ -244,7 +506,20 @@ fn lex(src: i64, len: i64) {
 // projekcja
 var _pj_kind: [16]i64    // 0=kolumna 1=count(*) 2=sum 3=min 4=max 5=avg
 var _pj_col: [16]i64     // indeks kolumny w schemacie (-1 dla count(*))
+var _pj_hide: [16]i64    // 1 = wpis dopisany tylko dla HAVING (nie wypisywany)
 var _pj_n: i64
+// etap 8: HAVING — warunki na agregatach (por. parse_having)
+var _hv_n: i64
+var _hv_pj: [8]i64       // indeks wpisu w _pj_* (własny lub dopisany ukryty)
+var _hv_kind: [8]i64
+var _hv_noff: [8]i64     // nazwa kolumny w agregacie HAVING (do rozwiązania po schemacie)
+var _hv_nlen: [8]i64
+var _hv_star: [8]i64     // 1 = count(*)
+var _hv_op: [8]i64
+var _hv_isint: [8]i64
+var _hv_i: [8]i64
+var _hv_f: [8]f64
+var _hv_on: i64
 // WHERE
 var _wc_col: [8]i64
 var _wc_op: [8]i64
@@ -254,14 +529,27 @@ var _wc_f: [8]f64
 var _wc_toff: [8]i64
 var _wc_tlen: [8]i64
 var _wc_n: i64
+// etap 7.3/7.4: lista IN oraz wzorzec LIKE
+var _in_n: i64
+var _in_k: [16]i64       // 0=int 1=float 2=tekst
+var _in_i: [16]i64
+var _in_f: [16]f64
+var _in_o: [16]i64
+var _in_l: [16]i64
+var _lk_o: i64
+var _lk_l: i64
+var _lk_pct: i64         // 1 = wzorzec kończy się '%'
+var _perr_msg: i64       // 1 = własny komunikat dla błędu parse_where (IN/LIKE)
 var _ob_col: i64         // -2 brak, -1 rowid, >=0 kolumna
 var _ob_desc: i64
 var _lim: i64
+var _off: i64            // OFFSET (etap 7.1) — ile wierszy pominac
+var _distinct: i64       // 1 = SELECT DISTINCT (etap 7.2)
 var _tname_off: i64
 var _tname_len: i64
 var _p: i64
 var _err: i64
-var _src: i64
+var _qsrc: i64
 var _srclen: i64
 
 fn tok_is_kw(i: i64, s: []u8) -> i64 {
@@ -271,19 +559,251 @@ fn tok_is_kw(i: i64, s: []u8) -> i64 {
 
 fn tok_text(i: i64) -> i64 = sys.slice_ptr(_txt[0..4096]) + _tv[i]
 
-fn f64_from_parts(ip: i64, fr: i64) -> f64 = f64(ip) + f64(fr) / 1000000.0
+// dv = wszystkie cyfry literału jako liczba, fdig = ile cyfr po kropce.
+// f64(dv) jest dokładne dla dv < 2^53 (do 15 cyfr), a 10^fdig jest dokładne
+// dla fdig <= 22 — wynik jest więc zaokrąglony poprawnie.
+fn f64_from_parts(dv: i64, fdig: i64) -> f64 {
+    if fdig <= 0 { return f64(dv) }
+    p10 = 1.0
+    i = 0
+    loop i < fdig { p10 = p10 * 10.0; i = i + 1 }
+    return f64(dv) / p10
+}
+
+// Warunki WHERE: <kolumna> <op> <literal> [AND ...]. Wspolne dla SELECT, UPDATE i DELETE.
+fn parse_where() -> i64 {
+    _wc_n = 0
+    loop 1 == 1 {
+        if _tk[_p] != 1 { return 8 }
+        _wc_col[_wc_n] = -3
+        _wc_name_off[_wc_n] = _tv[_p]
+        _wc_name_len[_wc_n] = _tl[_p]
+        _p = _p + 1
+        if tok_is_kw(_p, "is") == 1 {                 // kol IS [NOT] NULL
+            _p = _p + 1
+            if tok_is_kw(_p, "not") == 1 { _wc_op[_wc_n] = 7; _p = _p + 1 }
+            else { _wc_op[_wc_n] = 6 }
+            if tok_is_kw(_p, "null") == 0 { return 9 }
+            _p = _p + 1
+            _wc_kind[_wc_n] = 3
+            _wc_i[_wc_n] = 0
+            _wc_n = _wc_n + 1
+            if _wc_n >= 8 { return 10 }
+            if tok_is_kw(_p, "and") == 1 { _p = _p + 1 } else { break }
+            continue
+        }
+        // NOT IN / NOT LIKE / IN / LIKE
+        neg = 0
+        if tok_is_kw(_p, "not") == 1 {
+            if tok_is_kw(_p + 1, "in") == 1 or tok_is_kw(_p + 1, "like") == 1 { neg = 1; _p = _p + 1 }
+        }
+        if tok_is_kw(_p, "in") == 1 {
+            _p = _p + 1
+            _wc_op[_wc_n] = 8
+            if neg == 1 { _wc_op[_wc_n] = 9 }
+            if parse_in_list() != 0 { _perr_msg = 1; return 11 }
+            _wc_kind[_wc_n] = 0
+            _wc_n = _wc_n + 1
+            if _wc_n >= 8 { return 10 }
+            if tok_is_kw(_p, "and") == 1 { _p = _p + 1 } else { break }
+            continue
+        }
+        if tok_is_kw(_p, "like") == 1 {
+            _p = _p + 1
+            _wc_op[_wc_n] = 10
+            if neg == 1 { _wc_op[_wc_n] = 11 }
+            if _tk[_p] != 4 { _perr_msg = 2; return 12 }
+            _lk_o = _tv[_p]
+            _lk_l = _tl[_p]
+            _lk_pct = 0
+            j = 0
+            bad = 0
+            loop j < _lk_l {
+                ch = __mem_ld8(sys.slice_ptr(_txt[0..4096]) + _lk_o + j)
+                if ch == 37 {
+                    if j != _lk_l - 1 { bad = 1 }
+                    _lk_pct = 1
+                }
+                if ch == 95 { bad = 1 }
+                j = j + 1
+            }
+            if bad == 1 { _perr_msg = 2; return 13 }
+            _p = _p + 1
+            _wc_kind[_wc_n] = 0
+            _wc_n = _wc_n + 1
+            if _wc_n >= 8 { return 10 }
+            if tok_is_kw(_p, "and") == 1 { _p = _p + 1 } else { break }
+            continue
+        }
+        if _tk[_p] != 5 { return 9 }
+        _wc_op[_wc_n] = _tv[_p]
+        _p = _p + 1
+        if _tk[_p] == 2 { _wc_kind[_wc_n] = 0; _wc_i[_wc_n] = _tv[_p]; _p = _p + 1 }
+        else if _tk[_p] == 3 { _wc_kind[_wc_n] = 1; _wc_f[_wc_n] = f64_from_parts(_tv[_p], _tl[_p]); _p = _p + 1 }
+        else if _tk[_p] == 4 { _wc_kind[_wc_n] = 2; _wc_toff[_wc_n] = _tv[_p]; _wc_tlen[_wc_n] = _tl[_p]; _p = _p + 1 }
+        else { return 10 }
+        _wc_n = _wc_n + 1
+        if _wc_n >= 8 { return 10 }
+        if tok_is_kw(_p, "and") == 1 { _p = _p + 1 } else { break }
+    }
+    return 0
+}
+
+// Lista literałów w nawiasach: INT, REAL albo 'tekst' (do 16 wartości).
+fn parse_in_list() -> i64 {
+    if _tk[_p] != 8 { return 1 }
+    _p = _p + 1
+    _in_n = 0
+    loop 1 == 1 {
+        k = _in_n
+        if _tk[_p] == 2 { _in_k[k] = 0; _in_i[k] = _tv[_p] }
+        else if _tk[_p] == 3 { _in_k[k] = 1; _in_f[k] = f64_from_parts(_tv[_p], _tl[_p]) }
+        else if _tk[_p] == 4 { _in_k[k] = 2; _in_o[k] = _tv[_p]; _in_l[k] = _tl[_p] }
+        else { return 1 }
+        _in_n = _in_n + 1
+        _p = _p + 1
+        if _tk[_p] == 7 {
+            _p = _p + 1
+            if _in_n >= 16 { return 1 }
+            continue
+        }
+        break
+    }
+    if _tk[_p] != 9 { return 1 }
+    _p = _p + 1
+    return 0
+}
+
+// Agregat z HAVING: jeśli nie ma go w projekcji, dopisujemy UKRYTY wpis w _pj_*
+// (nie jest wypisywany), żeby ta sama maszyneria agregatów go policzyła.
+fn hv_slot(kind: i64, col: i64) -> i64 {
+    i = 0
+    loop i < _pj_n {
+        if _pj_kind[i] == kind and _pj_col[i] == col { return i }
+        i = i + 1
+    }
+    if _pj_n >= 16 { return -1 }
+    i = _pj_n
+    _pj_kind[i] = kind
+    _pj_col[i] = col
+    _pj_hide[i] = 1
+    _pj_n = _pj_n + 1
+    return i
+}
+
+// Rozwiązanie nazw w warunkach HAVING i przydział slotów agregatów.
+fn hv_bind() -> i64 {
+    j = 0
+    loop j < _hv_n {
+        col = -1
+        if _hv_star[j] == 0 {
+            col = resolve_col(_hv_noff[j], _hv_nlen[j])
+            if col == -4 or col == -1 { return 1 }
+        }
+        st = hv_slot(_hv_kind[j], col)
+        if st < 0 { return 1 }
+        _hv_pj[j] = st
+        j = j + 1
+    }
+    return 0
+}
+
+// sum/min/max/avg liczą na f64 — na kolumnie TEKSTOWEJ dawały 0 (cicha bzdura).
+// Lepiej odmówić: `SELECT min(cat)` zwracało 0, a sqlite3 „cat0".
+fn agg_types_ok() -> i64 {
+    i = 0
+    loop i < _pj_n {
+        k = _pj_kind[i]
+        c = _pj_col[i]
+        if k == 2 or k == 3 or k == 4 or k == 5 {
+            if c >= 0 {
+                if db.schema_type(c) == 2 { return 1 }
+                if db.schema_type(c) == 3 { return 1 }
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// HAVING <agregat> {= != < <= > >=} <liczba> [AND ...]
+fn parse_having() -> i64 {
+    _hv_n = 0
+    loop 1 == 1 {
+        if _tk[_p] != 1 { return 1 }
+        kind = 0
+        if tok_is_kw(_p, "count") == 1 { kind = 1 }
+        if tok_is_kw(_p, "sum") == 1 { kind = 2 }
+        if tok_is_kw(_p, "min") == 1 { kind = 3 }
+        if tok_is_kw(_p, "max") == 1 { kind = 4 }
+        if tok_is_kw(_p, "avg") == 1 { kind = 5 }
+        if kind == 0 { return 1 }
+        _p = _p + 1
+        if _tk[_p] != 8 { return 1 }
+        _p = _p + 1
+        star = 0
+        noff = 0
+        nlen = 0
+        if _tk[_p] == 6 {
+            star = 1
+            _p = _p + 1
+        } else {
+            if _tk[_p] != 1 { return 1 }
+            noff = _tv[_p]
+            nlen = _tl[_p]
+            _p = _p + 1
+        }
+        if _tk[_p] != 9 { return 1 }
+        _p = _p + 1
+        if _tk[_p] != 5 { return 1 }
+        op = _tv[_p]
+        _p = _p + 1
+        isint = 1
+        iv = 0
+        fv = 0.0
+        if _tk[_p] == 2 { iv = _tv[_p]; fv = f64(iv) }
+        else if _tk[_p] == 3 { isint = 0; fv = f64_from_parts(_tv[_p], _tl[_p]) }
+        else { return 1 }
+        _p = _p + 1
+        if _hv_n >= 8 { return 1 }
+        // kolumnę rozwiązujemy dopiero w hv_bind (schemat wczytujemy po parsowaniu)
+        _hv_pj[_hv_n] = -1
+        _hv_kind[_hv_n] = kind
+        _hv_noff[_hv_n] = noff
+        _hv_nlen[_hv_n] = nlen
+        _hv_star[_hv_n] = star
+        _hv_op[_hv_n] = op
+        _hv_isint[_hv_n] = isint
+        _hv_i[_hv_n] = iv
+        _hv_f[_hv_n] = fv
+        _hv_n = _hv_n + 1
+        if tok_is_kw(_p, "and") == 1 { _p = _p + 1 } else { break }
+    }
+    return 0
+}
 
 fn parse() -> i64 {
     _err = 0
+    _perr_msg = 0
     _pj_n = 0
     _wc_n = 0
     _ob_col = -2
     _ob_desc = 0
     _lim = -1
+    _off = 0
+    _distinct = 0
+    _hv_on = 0
+    _hv_n = 0
+    i = 0
+    loop i < 16 {
+        _pj_hide[i] = 0
+        i = i + 1
+    }
     _p = 0
     if _tn == 0 { _err = 1; return 1 }
     if tok_is_kw(_p, "select") == 0 { _err = 2; return 2 }
     _p = _p + 1
+    if tok_is_kw(_p, "distinct") == 1 { _distinct = 1; _p = _p + 1 }
     // projekcja
     loop 1 == 1 {
         if _tk[_p] == 6 {                        // *
@@ -334,22 +854,8 @@ fn parse() -> i64 {
     // WHERE
     if tok_is_kw(_p, "where") == 1 {
         _p = _p + 1
-        loop 1 == 1 {
-            if _tk[_p] != 1 { _err = 8; return 8 }
-            _wc_col[_wc_n] = -3
-            _wc_name_off[_wc_n] = _tv[_p]
-            _wc_name_len[_wc_n] = _tl[_p]
-            _p = _p + 1
-            if _tk[_p] != 5 { _err = 9; return 9 }
-            _wc_op[_wc_n] = _tv[_p]
-            _p = _p + 1
-            if _tk[_p] == 2 { _wc_kind[_wc_n] = 0; _wc_i[_wc_n] = _tv[_p]; _p = _p + 1 }
-            else if _tk[_p] == 3 { _wc_kind[_wc_n] = 1; _wc_f[_wc_n] = f64_from_parts(_tv[_p], _tl[_p]); _p = _p + 1 }
-            else if _tk[_p] == 4 { _wc_kind[_wc_n] = 2; _wc_toff[_wc_n] = _tv[_p]; _wc_tlen[_wc_n] = _tl[_p]; _p = _p + 1 }
-            else { _err = 10; return 10 }
-            _wc_n = _wc_n + 1
-            if tok_is_kw(_p, "and") == 1 { _p = _p + 1 } else { break }
-        }
+        r = parse_where()
+        if r != 0 { _err = r; return r }
     }
     // GROUP BY
     _gb_on = 0
@@ -362,6 +868,13 @@ fn parse() -> i64 {
         _gb_len = _tl[_p]
         _gb_on = 1
         _p = _p + 1
+    }
+    // HAVING (etap 8)
+    _hv_on = 0
+    if tok_is_kw(_p, "having") == 1 {
+        _p = _p + 1
+        if parse_having() != 0 { _perr_msg = 3; return 19 }
+        _hv_on = 1
     }
     // ORDER BY
     if tok_is_kw(_p, "order") == 1 {
@@ -382,6 +895,18 @@ fn parse() -> i64 {
         if _tk[_p] != 2 { _err = 13; return 13 }
         _lim = _tv[_p]
         _p = _p + 1
+        if _tk[_p] == 7 {                       // LIMIT offset, ile   (składnia SQLite)
+            if _tk[_p + 1] != 2 { _err = 13; return 13 }
+            _off = _lim
+            _lim = _tv[_p + 1]
+            _p = _p + 2
+        }
+        if tok_is_kw(_p, "offset") == 1 {       // LIMIT ile OFFSET offset
+            _p = _p + 1
+            if _tk[_p] != 2 { _err = 13; return 13 }
+            _off = _tv[_p]
+            _p = _p + 1
+        }
     }
     if _tk[_p] != 10 { _err = 14; return 14 }
     return 0
@@ -389,7 +914,7 @@ fn parse() -> i64 {
 
 
 // ---------- rozwiązanie nazw kolumn na indeksy ----------
-var _ncol: i64
+var _sncol: i64
 
 fn name_eq(off: i64, len: i64, col: i64) -> i64 {
     n = db.schema_name(col, sys.slice_ptr(_nb[0..256]), 256)
@@ -414,7 +939,7 @@ fn resolve_col(off: i64, len: i64) -> i64 {
         if r == 1 { return -1 }
     }
     c = 0
-    loop c < _ncol {
+    loop c < _sncol {
         if name_eq(off, len, c) == 1 {
             // `id INTEGER PRIMARY KEY` to alias rowidu — traktujemy jak `rowid`,
             // dzięki czemu działa seek po zakresie i nie ma podwójnego odczytu
@@ -487,23 +1012,51 @@ fn cmp_i(a: i64, b: i64, op: i64) -> i64 {
 
 fn text_cmp(col: i64, a_off: i64, a_len: i64, t_off: i64, t_len: i64, op: i64, neg: i64) -> i64 {
     // porownanie leksykograficzne bajt po bajcie
-    n = db.col_text(mcol(col), sys.slice_ptr(_nb[0..256]), 256)
-    m = t_len
-    if n < m { m = n }
-    i = 0
     r = 0
-    loop i < m {
-        x = __mem_ld8(sys.slice_ptr(_nb[0..256]) + i)
-        y = __mem_ld8(sys.slice_ptr(_txt[0..4096]) + t_off + i)
-        if x != y {
-            if x < y { r = -1 } else { r = 1 }
-            break
+    cc = mcol(col)
+    if cc >= 0 and db.col_is_blob(cc) == 1 {
+        // sqlite3: BLOB jest większy od każdego TEXT (kolejność klas wartości).
+        // Bez tego wiersz z BLOB-em wypadał „mniejszy" niż tekst o tym samym prefiksie.
+        r = 1
+    } else if cc >= 0 and db.col_type(cc) >= 12 {
+        // tekst z pliku: porównujemy CAŁĄ wartość. Poprzednia wersja kopiowała tylko
+        // 256 B do `_nb`, więc teksty o wspólnym prefiksie 256 B wypadały „równe".
+        p = db.col_text_raw(cc)
+        n = db.col_text_raw_len()
+        m = t_len
+        if n < m { m = n }
+        i = 0
+        loop i < m {
+            x = __mem_ld8(p + i)
+            y = __mem_ld8(sys.slice_ptr(_txt[0..4096]) + t_off + i)
+            if x != y {
+                if x < y { r = -1 } else { r = 1 }
+                break
+            }
+            i = i + 1
         }
-        i = i + 1
-    }
-    if r == 0 {
-        if n < t_len { r = -1 }
-        if n > t_len { r = 1 }
+        if r == 0 {
+            if n < t_len { r = -1 }
+            if n > t_len { r = 1 }
+        }
+    } else {
+        n = db.col_text(mcol(col), sys.slice_ptr(_nb[0..256]), 256)
+        m = t_len
+        if n < m { m = n }
+        i = 0
+        loop i < m {
+            x = __mem_ld8(sys.slice_ptr(_nb[0..256]) + i)
+            y = __mem_ld8(sys.slice_ptr(_txt[0..4096]) + t_off + i)
+            if x != y {
+                if x < y { r = -1 } else { r = 1 }
+                break
+            }
+            i = i + 1
+        }
+        if r == 0 {
+            if n < t_len { r = -1 }
+            if n > t_len { r = 1 }
+        }
     }
     if neg == 1 { r = 0 - r }
     if op == 0 { if r == 0 { return 1 }; return 0 }
@@ -512,6 +1065,88 @@ fn text_cmp(col: i64, a_off: i64, a_len: i64, t_off: i64, t_len: i64, op: i64, n
     if op == 3 { if r <= 0 { return 1 }; return 0 }
     if op == 4 { if r > 0 { return 1 }; return 0 }
     if r >= 0 { return 1 }
+    return 0
+}
+
+// Równość tekstu kolumny z literałem — po PEŁNEJ długości, nie do 256 B
+// (porównanie na buforze `_nb` myliło wartości o wspólnym prefiksie 256 bajtów).
+fn text_eq_lit(col: i64, off: i64, len: i64) -> i64 {
+    cc = mcol(col)
+    if cc < 0 { return 0 }
+    // tylko TEXT — BLOB nie jest równy literałowi tekstowemu (sqlite3: inna klasa)
+    if db.col_type(cc) < 12 or db.col_is_blob(cc) == 1 { return 0 }
+    p = db.col_text_raw(cc)
+    n = db.col_text_raw_len()
+    if n != len { return 0 }
+    i = 0
+    loop i < n {
+        if __mem_ld8(p + i) != __mem_ld8(sys.slice_ptr(_txt[0..4096]) + off + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// LIKE: obsługiwany tylko wzorzec `prefiks%` albo dokładny tekst, bez `_`.
+// ASCII porównujemy bez rozróżniania wielkości liter — tak robi sqlite3.
+fn like_col(col: i64) -> i64 {
+    cc = mcol(col)
+    if cc < 0 { return 0 }
+    // LIKE działa na tekście; BLOB nie pasuje (sqlite3: `blob LIKE 'B%'` = 0)
+    if db.col_type(cc) < 12 or db.col_is_blob(cc) == 1 { return 0 }
+    p = db.col_text_raw(cc)
+    n = db.col_text_raw_len()
+    plen = _lk_l
+    if _lk_pct == 1 { plen = plen - 1 }
+    if n < plen { return 0 }
+    if _lk_pct == 0 and n != plen { return 0 }
+    i = 0
+    loop i < plen {
+        x = lower(__mem_ld8(p + i))
+        y = lower(__mem_ld8(sys.slice_ptr(_txt[0..4096]) + _lk_o + i))
+        if x != y { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// IN: 1 = wartość kolumny jest na liście
+fn in_match(col: i64) -> i64 {
+    if col == -1 {
+        rid = db.cur_rowid()
+        j = 0
+        loop j < _in_n {
+            if _in_k[j] == 0 and _in_i[j] == rid { return 1 }
+            j = j + 1
+        }
+        return 0
+    }
+    if col == -2 { return 0 }
+    cc = mcol(col)
+    if cc < 0 { return 0 }
+    if db.col_type(cc) >= 12 {
+        j = 0
+        loop j < _in_n {
+            if _in_k[j] == 2 {
+                if text_eq_lit(col, _in_o[j], _in_l[j]) == 1 { return 1 }
+            }
+            j = j + 1
+        }
+        return 0
+    }
+    if db.is_null(cc) == 1 { return 0 }
+    load_col(col)
+    j = 0
+    loop j < _in_n {
+        if _in_k[j] == 0 {
+            if _cval_isint == 1 { if _cval_i == _in_i[j] { return 1 } }
+            else { if _cval_f == f64(_in_i[j]) { return 1 } }
+        }
+        if _in_k[j] == 1 {
+            if _cval_isint == 1 { if f64(_cval_i) == _in_f[j] { return 1 } }
+            else { if _cval_f == _in_f[j] { return 1 } }
+        }
+        j = j + 1
+    }
     return 0
 }
 
@@ -528,6 +1163,7 @@ fn resolve_group() {
 
 fn rowid_range() {
     _w_seek = -1
+    _w_seek_on = 0
     _w_stop = -1
     k = 0
     loop k < _wc_n {
@@ -542,6 +1178,7 @@ fn rowid_range() {
         }
         k = k + 1
     }
+    if _w_seek >= 0 { _w_seek_on = 1 }
 }
 
 // Plan dostępu: jeśli WHERE filtruje po pierwszej kolumnie istniejącego indeksu
@@ -552,16 +1189,15 @@ fn rowid_range() {
 // przechodzimy wpisy indeksu (bez czytania tabeli) i jeśli zakres kończy się
 // w `_ix_probe` wpisach — używamy indeksu, inaczej skanujemy tabelę.
 var _ix_probe: i64
-var _probe_n: i64        // globalna, bo lokalna w pętli z `db.*` bywa niszczona (bug STRATA)
 
 fn plan_probe() -> i64 {
     if db.idx_seek_ge(_ix_root, _ix_low) == 0 { return 1 }
-    _probe_n = 0
+    n = 0                 // lokalna w pętli z wywołaniem w warunku — działa od BUG #2
     loop db.idx_next() == 1 {
         k = db.idx_key_int()
         if _ix_hi_on == 1 and k > _ix_high { return 1 }
-        _probe_n = _probe_n + 1
-        if _probe_n > _ix_probe { return 0 }
+        n = n + 1
+        if n > _ix_probe { return 0 }
     }
     return 1
 }
@@ -569,12 +1205,12 @@ fn plan_probe() -> i64 {
 // Sonda dla skanu wstecz: liczy wpisy od końca indeksu w dół do dolnej granicy.
 fn plan_probe_rev() -> i64 {
     if db.idx_open_last(_ix_root) == 0 { return 1 }
-    _probe_n = 0
+    n = 0
     loop db.idx_prev() == 1 {
         k = db.idx_key_int()
         if _ix_lo_on == 1 and k < _ix_low { return 1 }
-        _probe_n = _probe_n + 1
-        if _probe_n > _ix_probe { return 0 }
+        n = n + 1
+        if n > _ix_probe { return 0 }
     }
     return 1
 }
@@ -728,7 +1364,7 @@ fn scan_next() -> i64 {
 }
 
 fn scan_start(root: i64) -> i64 {
-    if _w_seek > 0 { return db.cur_seek(root, _w_seek) }
+    if _w_seek_on == 1 { return db.cur_seek(root, _w_seek) }
     return db.cur_open(root)
 }
 
@@ -742,6 +1378,33 @@ fn row_matches() -> i64 {
     k = 0
     loop k < _wc_n {
         c = _wc_col[k]
+        op = _wc_op[k]
+        if op == 6 {                                  // IS NULL
+            if db.is_null(c) != 1 { return 0 }
+            k = k + 1
+            continue
+        } else {
+        if op == 7 {                                  // IS NOT NULL
+            if db.is_null(c) == 1 { return 0 }
+            k = k + 1
+            continue
+        }
+        if op == 8 or op == 9 {                       // [NOT] IN (...)
+            if c != -1 and c != -2 and db.is_null(c) == 1 { return 0 }
+            m = in_match(c)
+            if op == 8 { if m == 0 { return 0 } } else { if m == 1 { return 0 } }
+            k = k + 1
+            continue
+        }
+        if op == 10 or op == 11 {                     // [NOT] LIKE 'prefiks%'
+            if c != -1 and c != -2 and db.is_null(c) == 1 { return 0 }
+            m = like_col(c)
+            if op == 10 { if m == 0 { return 0 } } else { if m == 1 { return 0 } }
+            k = k + 1
+            continue
+        }
+        // NULL nie przechodzi zadnego porownania (semantyka SQL-a, nie C)
+        if c != -1 and c != -2 and db.is_null(c) == 1 { return 0 }
         if _wc_kind[k] == 2 {
             if text_cmp(c, 0, 0, _wc_toff[k], _wc_tlen[k], _wc_op[k], 0) == 0 { return 0 }
         } else {
@@ -763,6 +1426,7 @@ fn row_matches() -> i64 {
                 if ok == 0 { return 0 }
             }
         }
+        }
         k = k + 1
     }
     return 1
@@ -774,13 +1438,40 @@ fn print_cell(col: i64) {
     col = mcol(col)
     if col == -1 { wi(db.cur_rowid()); return }
     t = db.col_type(col)
-    if t == 0 and db.is_null(col) == 1 { wi(db.col_int(col)); return }
+    if t == 0 {
+        // serial 0 to albo NULL, albo kolumna INTEGER PRIMARY KEY (alias rowidu,
+        // która w rekordzie leży jako NULL) — rozróżniamy po schemacie
+        if _ix_cov == 0 and db.col_is_pk_alias(col) == 1 { wi(db.cur_rowid()); return }
+        return
+    }
     if t == 7 { wf6(db.col_f64(col)); return }
-    if t >= 12 and (t % 2) == 1 {
+    if t >= 12 {
+        // tekst albo BLOB — piszemy BEZPOŚREDNIO z pliku (lub z bufora overflow),
+        // porcjami: wcześniej 256-bajtowy bufor ucinał dłuższe wartości
+        wp = db.col_bytes_raw(col)
+        n = db.col_text_raw_len()
+        if wp != 0 {
+            if _quiet == 0 {
+                off = 0
+                loop off < n {
+                    cnt = 4096
+                    if cnt > n - off { cnt = n - off }
+                    sys.write(1, wp + off, cnt)
+                    off = off + cnt
+                }
+            }
+            return
+        }
         n = db.col_text(col, sys.slice_ptr(_nb[0..256]), 256)
         if _quiet == 0 { sys.write(1, sys.slice_ptr(_nb[0..256]), n) }
         return
     }
+    // Kolumna zadeklarowana jako REAL, a wartość zapisana jako liczba całkowita
+    // (SQLite tak robi: MEM_IntReal — 1.0 leży w rekordzie jako serial 1..9, żeby
+    // zaoszczędzić 8 bajtów, a `typeof()` nadal mówi 'real'). Wtedy trzeba
+    // wydrukować „1.0", nie „1" — inaczej czytnik rozjeżdża się z sqlite3 na
+    // każdym pliku napisanym przez SQLite.
+    if db.schema_type(col) == 1 { wf6(db.col_f64(col)); return }
     wi(db.col_int(col))
 }
 
@@ -830,6 +1521,46 @@ fn agg_add_all() {
     }
 }
 
+// porównanie wartości agregatu (int lub f64) z literałem warunku HAVING
+fn hv_cmp(isint: i64, vi: i64, vf: f64, j: i64) -> i64 {
+    if isint == 1 and _hv_isint[j] == 1 { return cmp_i(vi, _hv_i[j], _hv_op[j]) }
+    a = vf
+    b = _hv_f[j]
+    if _hv_isint[j] == 1 { b = f64(_hv_i[j]) }
+    if _hv_op[j] == 0 { if a == b { return 1 }; return 0 }
+    if _hv_op[j] == 1 { if a != b { return 1 }; return 0 }
+    if _hv_op[j] == 2 { if a < b { return 1 }; return 0 }
+    if _hv_op[j] == 3 { if a <= b { return 1 }; return 0 }
+    if _hv_op[j] == 4 { if a > b { return 1 }; return 0 }
+    if a >= b { return 1 }
+    return 0
+}
+
+// HAVING na akumulatorach (ścieżka sortująca GROUP BY oraz agregat bez GROUP BY).
+// NULL (min/max/avg z pustej grupy) nie spełnia żadnego warunku — jak w SQL.
+fn hv_ok_agg() -> i64 {
+    j = 0
+    loop j < _hv_n {
+        i = _hv_pj[j]
+        kind = _pj_kind[i]
+        isint = 1
+        vi = 0
+        vf = 0.0
+        nul = 0
+        if kind == 1 { vi = _ag_cnt[i]; vf = f64(vi) }
+        else if kind == 2 {
+            if _ag_int[i] == 1 { vi = _ag_sumi[i]; vf = f64(vi) } else { isint = 0; vf = _ag_sumf[i] }
+        }
+        else if kind == 3 { if _ag_has[i] == 0 { nul = 1 } else { isint = _ag_int[i]; vf = _ag_min[i]; if isint == 1 { vi = i64(vf) } } }
+        else if kind == 4 { if _ag_has[i] == 0 { nul = 1 } else { isint = _ag_int[i]; vf = _ag_max[i]; if isint == 1 { vi = i64(vf) } } }
+        else { if _ag_cnt[i] == 0 { nul = 1 } else { isint = 0; vf = _ag_sumf[i] / f64(_ag_cnt[i]) } }
+        if nul == 1 { return 0 }
+        if hv_cmp(isint, vi, vf, j) == 0 { return 0 }
+        j = j + 1
+    }
+    return 1
+}
+
 fn agg_print_one(i: i64) {
     k = _pj_kind[i]
     if k == 1 { wi(_ag_cnt[i]) }
@@ -837,10 +1568,10 @@ fn agg_print_one(i: i64) {
         if _ag_int[i] == 1 { wi(_ag_sumi[i]) } else { wf6(_ag_sumf[i]) }
     }
     else if k == 3 {
-        if _ag_has[i] == 0 { wr("") } else { if _ag_int[i] == 1 { wi(i64(_ag_min[i])) } else { wf6(_ag_min[i]) } }
+        if _ag_has[i] == 0 { wsay("") } else { if _ag_int[i] == 1 { wi(i64(_ag_min[i])) } else { wf6(_ag_min[i]) } }
     }
     else if k == 4 {
-        if _ag_has[i] == 0 { wr("") } else { if _ag_int[i] == 1 { wi(i64(_ag_max[i])) } else { wf6(_ag_max[i]) } }
+        if _ag_has[i] == 0 { wsay("") } else { if _ag_int[i] == 1 { wi(i64(_ag_max[i])) } else { wf6(_ag_max[i]) } }
     }
     else {
         if _ag_cnt[i] == 0 { wf6(0.0) } else { wf6(_ag_sumf[i] / f64(_ag_cnt[i])) }
@@ -849,24 +1580,32 @@ fn agg_print_one(i: i64) {
 
 fn agg_print_all() {
     i = 0
+    first = 1
     loop i < _pj_n {
-        if i > 0 { wr("|") }
-        agg_print_one(i)
+        if _pj_hide[i] == 0 {
+            if first == 0 { wsay("|") }
+            agg_print_one(i)
+            first = 0
+        }
         i = i + 1
     }
-    wr("\n")
+    wsay("\n")
 }
 
 // wypisz jeden wiersz wyniku dla grupy: kolumna grupowa + agregaty z akumulatorów
 fn print_group(rec: i64, rowid: i64) {
     db.use_rec_rowid(rec, rowid)
     i = 0
+    first = 1
     loop i < _pj_n {
-        if i > 0 { wr("|") }
-        if _pj_kind[i] == 0 { print_cell(_pj_col[i]) } else { agg_print_one(i) }
+        if _pj_hide[i] == 0 {
+            if first == 0 { wsay("|") }
+            if _pj_kind[i] == 0 { print_cell(_pj_col[i]) } else { agg_print_one(i) }
+            first = 0
+        }
         i = i + 1
     }
-    wr("\n")
+    wsay("\n")
 }
 
 // ---------- sortowanie (heapsort) ----------
@@ -888,10 +1627,17 @@ fn f64_ptr(b: i64) -> f64 {
 }
 
 // porządek totalny IEEE-754 dla f64: dodatnie -> bits | MSB, ujemne -> ~bits
+// Klucz sortowania dla f64: monotoniczny względem wartości PRZY PORÓWNANIU
+// ZE ZNAKIEM. Poprzednia wersja robiła mapę monotoniczną dla porównania
+// bez znaku (`~bits` dla ujemnych, `bits|2^63` dla dodatnich), więc przy
+// porównaniu `i64` kolejność wychodziła odwrócona: ORDER BY val dawało
+// 0.0, 1.0e-05, 0.25, 1.0, 1.5, 2.0, 3.0, a na końcu -2.0.
+// Teraz: ujemne -> ~bits z ustawionym bitem znaku (rosnąco z wartością),
+// dodatnie -> bits (bez zmian).
 fn key_f64(v: f64) -> i64 {
     bits = ptr_f64(v)
-    if bits < 0 { return (-1) - bits }
-    return bits | 0x8000000000000000
+    if bits < 0 { return ((-1) - bits) ^ 0x8000000000000000 }
+    return bits
 }
 
 // Klucz porządku dla wartości kolumny (grupy, sortowanie numeryczne).
@@ -899,21 +1645,128 @@ fn key_f64(v: f64) -> i64 {
 // grupa), ale NIE jest porządkiem leksykograficznym; sortowanie po tekście idzie
 // osobną ścieżką (srt_push_txt).
 fn key_of(col: i64) -> i64 {
+    // Kolumna zadeklarowana jako REAL może trzymać część wartości jako liczby
+    // całkowite (MEM_IntReal — tak SQLite zapisuje 1.0). Klucz sortowania musi
+    // być wtedy liczbowy, inaczej całkowite wpisy lądują w osobnej grupie:
+    // ORDER BY val dawało 1.0e-05, 0.25, 1.5, -2.0, 0.0, 1.0, 2.0, 3.0 zamiast
+    // -2.0, 0.0, 1.0e-05, 0.25, 1.0, 1.5, 2.0, 3.0.
+    sort_real = 0
+    if db.schema_type(col) == 1 { sort_real = 1 }
     if _ix_cov == 1 { if col == _ix_ocol { col = 0 } else { return db.cur_rowid() } }
     t = db.col_type(col)
-    if t >= 12 and (t % 2) == 1 {
-        n = db.col_text(col, sys.slice_ptr(_nb[0..512]), 512)
+    // NULL jest mniejszy od każdej wartości (sqlite3: w ASC pierwszy, w DESC
+    // ostatni) — bez tego lądował w losowym miejscu, bo kluczem było 0.
+    if t == 0 { return 0 - 9223372036854775807 - 1 }
+    if t >= 12 {
+        // Skrót z CAŁEJ wartości, nie z 512-bajtowego prefiksu: dwa teksty o wspólnym
+        // początku (≥512 B) trafiały do jednej grupy GROUP BY. Bajty czytamy wskaźnikiem
+        // do rekordu — jest aktualny, bo wołający dopiero co wczytał ten wiersz.
+        p = db.col_text_raw(col)
+        n = db.col_text_raw_len()
         h = 1469598103934665603
         i = 0
         loop i < n {
-            h = (h ^ __mem_ld8(sys.slice_ptr(_nb[0..512]) + i)) * 1099511628211
+            h = (h ^ __mem_ld8(p + i)) * 1099511628211
             i = i + 1
         }
         return h
     }
     load_col(col)
-    if _cval_isint == 1 { return _cval_i }
+    if _cval_isint == 1 {
+        if sort_real == 1 { return key_f64(f64(_cval_i)) }
+        return _cval_i
+    }
     return key_f64(_cval_f)
+}
+
+// ---------- etap 7.2: DISTINCT ----------
+// Sygnatura rzutowanego wiersza: dwa niezależne skróty 64-bit (FNV-1a + mnożnik)
+// po typach i wartościach kolumn. DISTINCT porównuje sygnatury wierszy SĄSIEDNICH
+// po posortowaniu klucza, więc wystarczy pamiętać poprzednią. Uwaga uczciwa:
+// to odcisk 128-bit, nie porównanie bajt w bajt — kolizja jest teoretycznie możliwa
+// (praktycznie 2^-128), a różnica typów (1 vs 1.0) daje różne sygnatury.
+var _dsigc: [16]i64
+var _dsn: i64
+var _dsig0: i64
+var _dsig1: i64
+
+fn sig_b(b: i64) {
+    _dsig0 = (_dsig0 ^ (b + 1)) * 1099511628211
+    _dsig1 = _dsig1 * 1000003 + (b + 7)
+}
+
+// Zbiór już widzianych sygnatur (adresowanie otwarte, 262144 sloty x 16 B = 4 MB).
+// Potrzebny, bo przy DISTINCT + ORDER BY równe wiersze NIE muszą być obok siebie:
+// sortowanie idzie po kluczu ORDER BY, a nie po całym rzutowanym wierszu.
+var _dsbase: i64
+var _dsh_full: i64
+buf _dst[4194304]
+
+fn dsig_reset() {
+    _dsbase = sys.slice_ptr(_dst[0..4194304])
+    i = 0
+    loop i < 262144 {
+        __mem_st64(_dsbase + i * 16, 0)
+        __mem_st64(_dsbase + i * 16 + 8, 0)
+        i = i + 1
+    }
+    _dsh_full = 0
+}
+
+// 1 = taki wiersz już był (duplikat)
+fn dsig_seen() -> i64 {
+    slot = (_dsig0 ^ (_dsig1 * 31)) % 262144
+    if slot < 0 { slot = 0 - slot }
+    i = 0
+    loop i < 262144 {
+        a = __mem_ld64(_dsbase + slot * 16)
+        b = __mem_ld64(_dsbase + slot * 16 + 8)
+        if a == 0 and b == 0 {
+            __mem_st64(_dsbase + slot * 16, _dsig0)
+            __mem_st64(_dsbase + slot * 16 + 8, _dsig1)
+            return 0
+        }
+        if a == _dsig0 and b == _dsig1 { return 1 }
+        slot = slot + 1
+        if slot >= 262144 { slot = 0 }
+        i = i + 1
+    }
+    _dsh_full = 1
+    return 0
+}
+
+fn row_sig() {
+    _dsig0 = 1469598103934665603
+    _dsig1 = 1
+    i = 0
+    loop i < _dsn {
+        cc = mcol(_dsigc[i])
+        if cc < 0 {
+            // w trybie pokrywającym kolumna spoza indeksu to rowid
+            sig_b(99)
+            sig_b(db.cur_rowid())
+        } else {
+            t = db.col_type(cc)
+            sig_b(t)
+            if t >= 12 {
+                p = db.col_bytes_raw(cc)
+                l = db.col_text_raw_len()
+                sig_b(l)
+                k = 0
+                loop k < l {
+                    sig_b(__mem_ld8(p + k))
+                    k = k + 1
+                }
+            } else if t == 0 {
+                sig_b(0)
+            } else if t == 7 {
+                sig_b(key_f64(db.col_f64(cc)))
+            } else {
+                sig_b(db.col_int(cc))
+            }
+        }
+        i = i + 1
+    }
 }
 
 // porównanie leksykograficzne dwóch łańcuchów w pliku
@@ -954,16 +1807,21 @@ fn srt_swap(a: i64, b: i64) {
 
 fn srt_less(a: i64, b: i64) -> i64 {
     p = sys.slice_ptr(_srt[0..8388608])
+    ra = __mem_ld64(p + a * 32 + 24)
+    rb = __mem_ld64(p + b * 32 + 24)
     if _srt_txt == 1 {
         c = txt_cmp_raw(__mem_ld64(p + a * 32), __mem_ld64(p + a * 32 + 8), __mem_ld64(p + b * 32), __mem_ld64(p + b * 32 + 8))
-        if _ob_desc == 1 { if c > 0 { return 1 }; return 0 }
-        if c < 0 { return 1 }
-        return 0
+        if c > 0 { if _ob_desc == 1 { return 1 }; return 0 }
+        if c < 0 { if _ob_desc == 1 { return 0 }; return 1 }
+    } else {
+        ka = __mem_ld64(p + a * 32)
+        kb = __mem_ld64(p + b * 32)
+        if ka > kb { if _ob_desc == 1 { return 1 }; return 0 }
+        if ka < kb { if _ob_desc == 1 { return 0 }; return 1 }
     }
-    ka = __mem_ld64(p + a * 32)
-    kb = __mem_ld64(p + b * 32)
-    if _ob_desc == 1 { if ka > kb { return 1 }; return 0 }
-    if ka < kb { return 1 }
+    // remis kluczy: rozstrzyga rowid rosnąco — inaczej kolejność wierszy o równych
+    // kluczach zależy od układu kopca (sqlite3 też wychodzi wtedy po rowid)
+    if ra < rb { return 1 }
     return 0
 }
 
@@ -993,15 +1851,16 @@ fn srt_store(i: i64, k0: i64, k1: i64, rec: i64, rowid: i64) {
     __mem_st64(p + i * 32 + 24, rowid)
 }
 
-fn srt_key_less(k0: i64, k1: i64, k2: i64, k3: i64) -> i64 {
+fn srt_key_less(k0: i64, k1: i64, k2: i64, k3: i64, r0: i64, r1: i64) -> i64 {
     if _srt_txt == 1 {
         c = txt_cmp_raw(k0, k1, k2, k3)
-        if _ob_desc == 1 { if c > 0 { return 1 }; return 0 }
-        if c < 0 { return 1 }
-        return 0
+        if c > 0 { if _ob_desc == 1 { return 1 }; return 0 }
+        if c < 0 { if _ob_desc == 1 { return 0 }; return 1 }
+    } else {
+        if k0 > k2 { if _ob_desc == 1 { return 1 }; return 0 }
+        if k0 < k2 { if _ob_desc == 1 { return 0 }; return 1 }
     }
-    if _ob_desc == 1 { if k0 > k2 { return 1 }; return 0 }
-    if k0 < k2 { return 1 }
+    if r0 < r1 { return 1 }
     return 0
 }
 
@@ -1018,11 +1877,23 @@ fn srt_push4(k0: i64, k1: i64, rec: i64, rowid: i64) {
         return
     }
     better = 0
-    if srt_key_less(k0, k1, __mem_ld64(p), __mem_ld64(p + 8)) == 1 { better = 1 }
+    if srt_key_less(k0, k1, __mem_ld64(p), __mem_ld64(p + 8), rowid, __mem_ld64(p + 24)) == 1 { better = 1 }
     if better == 1 {
         srt_store(0, k0, k1, rec, rowid)
         sift(0, _topk)
     }
+}
+
+// Klucze tekstowe rekordów z overflow trzeba SKOPIOWAĆ: ich bajty leżą w jednym
+// wspólnym buforze `_ofb`, który kolejny wiersz nadpisuje (objaw: ORDER BY cat DESC
+// zwracał wiersz 199 zamiast 303, bo porównywał cudze bajty).
+var _srtk_used: i64
+var _srtk_full: i64
+buf _srtk[4194304]
+
+fn srtk_reset() {
+    _srtk_used = 0
+    _srtk_full = 0
 }
 
 fn srt_push(key: i64, rec: i64, rowid: i64) {
@@ -1043,6 +1914,23 @@ fn srt_push_txt(col: i64, rec: i64, rowid: i64) {
         load_col(c)
         if _cval_isint == 1 { srt_push4(_cval_i, 0, rec, rowid) } else { srt_push4(key_f64(_cval_f), 0, rec, rowid) }
         return
+    }
+    if db.rec_overflowed() == 1 {
+        if l + 1 > 4194304 - _srtk_used {
+            // brak miejsca na kopię klucza — lepiej odmówić niż porównywać śmieci
+            _srtk_full = 1
+            srt_push4(p, l, rec, rowid)
+            return
+        }
+        base = sys.slice_ptr(_srtk[0..4194304])
+        dst = base + _srtk_used
+        k = 0
+        loop k < l {
+            __mem_st8(dst + k, __mem_ld8(p + k))
+            k = k + 1
+        }
+        p = dst
+        _srtk_used = _srtk_used + l + 1
     }
     srt_push4(p, l, rec, rowid)
 }
@@ -1070,7 +1958,7 @@ var _HC: i64              // liczba slotow (ustawiana w group_hash)
 var _h_ng: i64            // ile grup juz jest
 var _h_na: i64            // ile agregatow obsluguje tablica
 var _h_amap: [16]i64      // projekcja -> numer agregatu (-1 = nie agregat)
-buf _ht[917504]           // 4096 slotow x 28 slow x 8 B: key, rec, rowid, used + 4 x 6
+buf _ght[917504]           // 4096 slotow x 28 slow x 8 B: key, rec, rowid, used + 4 x 6
 
 // uklad slowa w slocie: 0=klucz 8=rekord 16=rowid 24=zajety
 // agregat j: 4+j*6 = licznik, +1 suma i64, +2 suma f64, +3 min, +4 max, +5 flaga int
@@ -1090,6 +1978,33 @@ fn h_zero(slot: i64) {
         __mem_st64(p + (4 + j * 6 + 5) * 8, 1)
         j = j + 1
     }
+}
+
+// HAVING na tablicy mieszającej: wartości leżą przy slocie grupy
+fn hv_ok_hash(slot: i64) -> i64 {
+    j = 0
+    loop j < _hv_n {
+        i = _hv_pj[j]
+        ai = _h_amap[i]
+        if ai < 0 { return 1 }
+        b = ht_base(slot) + (4 + ai * 6) * 8
+        kind = _pj_kind[i]
+        isint = 1
+        vi = 0
+        vf = 0.0
+        nul = 0
+        if kind == 1 { vi = __mem_ld64(b); vf = f64(vi) }
+        else if kind == 2 {
+            if __mem_ld64(b + 40) == 1 { vi = __mem_ld64(b + 8); vf = f64(vi) } else { isint = 0; vf = f64_ptr(__mem_ld64(b + 16)) }
+        }
+        else if kind == 3 { if __mem_ld64(b) == 0 { nul = 1 } else { isint = 0; vf = f64_ptr(__mem_ld64(b + 24)) } }
+        else if kind == 4 { if __mem_ld64(b) == 0 { nul = 1 } else { isint = 0; vf = f64_ptr(__mem_ld64(b + 32)) } }
+        else { if __mem_ld64(b) == 0 { nul = 1 } else { isint = 0; vf = f64_ptr(__mem_ld64(b + 16)) / f64(__mem_ld64(b)) } }
+        if nul == 1 { return 0 }
+        if hv_cmp(isint, vi, vf, j) == 0 { return 0 }
+        j = j + 1
+    }
+    return 1
 }
 
 fn h_find(key: i64) -> i64 {
@@ -1138,6 +2053,13 @@ fn h_add(slot: i64) {
     }
 }
 
+// Wypis/agregacja wiersza odłożonego w sortowniku: normalnie używamy wskaźnika,
+// a dla rekordów z overflow (pin 0) wracamy kursorem po rowid.
+fn use_pinned(rec: i64, rowid: i64) {
+    if rec != 0 { db.use_rec_rowid(rec, rowid); return }
+    if db.cur_seek(_root, rowid) == 1 { db.cur_next() }
+}
+
 fn h_print_one(slot: i64, i: i64) {
     b = ht_base(slot) + (4 + _h_amap[i] * 6) * 8
     cnt = __mem_ld64(b)
@@ -1147,10 +2069,10 @@ fn h_print_one(slot: i64, i: i64) {
         if __mem_ld64(b + 40) == 1 { wi(__mem_ld64(b + 8)) } else { wf6(f64_ptr(__mem_ld64(b + 16))) }
     }
     else if k == 3 {
-        if cnt == 0 { wr("") } else { if __mem_ld64(b + 40) == 1 { wi(i64(f64_ptr(__mem_ld64(b + 24)))) } else { wf6(f64_ptr(__mem_ld64(b + 24))) } }
+        if cnt == 0 { wsay("") } else { if __mem_ld64(b + 40) == 1 { wi(i64(f64_ptr(__mem_ld64(b + 24)))) } else { wf6(f64_ptr(__mem_ld64(b + 24))) } }
     }
     else if k == 4 {
-        if cnt == 0 { wr("") } else { if __mem_ld64(b + 40) == 1 { wi(i64(f64_ptr(__mem_ld64(b + 32)))) } else { wf6(f64_ptr(__mem_ld64(b + 32))) } }
+        if cnt == 0 { wsay("") } else { if __mem_ld64(b + 40) == 1 { wi(i64(f64_ptr(__mem_ld64(b + 32)))) } else { wf6(f64_ptr(__mem_ld64(b + 32))) } }
     }
     else {
         if cnt == 0 { wf6(0.0) } else { wf6(f64_ptr(__mem_ld64(b + 16)) / f64(cnt)) }
@@ -1159,19 +2081,23 @@ fn h_print_one(slot: i64, i: i64) {
 
 fn h_print_group(slot: i64) {
     p = ht_base(slot)
-    db.use_rec_rowid(__mem_ld64(p + 8), __mem_ld64(p + 16))
+    use_pinned(__mem_ld64(p + 8), __mem_ld64(p + 16))
     i = 0
+    first = 1
     loop i < _pj_n {
-        if i > 0 { wr("|") }
-        if _h_amap[i] >= 0 { h_print_one(slot, i) } else { print_cell(_pj_col[i]) }
+        if _pj_hide[i] == 0 {
+            if first == 0 { wsay("|") }
+            if _h_amap[i] >= 0 { h_print_one(slot, i) } else { print_cell(_pj_col[i]) }
+            first = 0
+        }
         i = i + 1
     }
-    wr("\n")
+    wsay("\n")
 }
 
 // 1 = wynik wypisany, 0 = trzeba uzyc sciezki sortujacej
 fn group_hash() -> i64 {
-    _hbase = sys.slice_ptr(_ht[0..917504])
+    _hbase = sys.slice_ptr(_ght[0..917504])
     _HC = 4096
     _h_na = 0
     i = 0
@@ -1201,7 +2127,7 @@ fn group_hash() -> i64 {
             p = ht_base(s)
             if __mem_ld64(p + 24) == 0 {
                 __mem_st64(p, k)
-                __mem_st64(p + 8, db.cur_rec())
+                __mem_st64(p + 8, db.pin_rec())
                 __mem_st64(p + 16, db.cur_rowid())
                 __mem_st64(p + 24, 1)
                 h_zero(s)
@@ -1223,29 +2149,599 @@ fn group_hash() -> i64 {
     heap_sort(_sn)
     pbuf = sys.slice_ptr(_srt[0..8388608])
     r = 0
+    out = 0
     loop r < _sn {
-        h_print_group(h_find(__mem_ld64(pbuf + r * 32)))
+        slot = h_find(__mem_ld64(pbuf + r * 32))
+        ok = 1
+        if _hv_on == 1 { if hv_ok_hash(slot) == 0 { ok = 0 } }
+        if ok == 1 {
+            // etap 7.1: LIMIT/OFFSET działają też na grupach (wcześniej ignorowane);
+            // grupy odsiane przez HAVING nie liczą się do OFFSET-u ani LIMIT-u
+            if _off > 0 {
+                _off = _off - 1
+            } else {
+                if _lim >= 0 and out >= _lim { break }
+                h_print_group(slot)
+                out = out + 1
+            }
+        }
         r = r + 1
     }
-    _res_rows = _sn
+    _res_rows = out
     return 1
+}
+
+
+// ================= etap 5.4: DML z poziomu SQL-a =================
+// Zapis: bt (drzewa) + wr (dziennik, blokady). Instrukcja DML poza jawna
+// transakcja jest wlasna transakcja (autocommit), tak jak w sqlite3.
+// Obslugiwany schemat to t(id INTEGER PRIMARY KEY, cat TEXT, val REAL, n INTEGER)
+// z indeksem po n — inne schematy sa jawnie odrzucane, zamiast cicho psuc pliku.
+var _rw: i64
+var _txstate: i64           // 0 = brak, 1 = BEGIN, 2 = transakcja automatyczna
+var _root_t: i64
+var _root_i: i64
+var _affected: i64
+
+var _csel: [16]i64       // lista kolumn z INSERT INTO t (...)
+var _cseln: i64
+var _s_col: [16]i64      // SET: kolumna
+var _s_mode: [16]i64     // SET: 0=literal 1=+ 2=- 3=* 4=/
+var _s_n: i64
+
+var _v_kind: [16]i64     // 0=int 1=float 2=text 3=NULL
+var _v_i: [16]i64
+var _v_f: [16]f64
+var _v_off: [16]i64
+var _v_len: [16]i64
+var _v_col: [16]i64
+var _vn: i64
+
+var _rows: [65536]i64  // rowidy wybrane przez WHERE (jedna porcja)
+const BATCH = 65536
+var _after: i64
+var _have_after: i64
+var _rn: i64
+buf _catbuf[4096]        // tekst kolumny cat przy UPDATE
+
+// ---------- otwarcie do zapisu ----------
+pub fn open_rw(path: []u8) -> i64 {
+    if wr.open_rw(path) != 0 { return -1 }
+    wr.recover()
+    if bt.init() != 0 { return -2 }
+    _rw = 1
+    _txstate = 0
+    if db.open_db(path) != 0 { return -3 }
+    _root_t = bt.schema_root("t")
+    _root_i = bt.schema_root("idx_n")
+    if _root_t < 1 { return -4 }
+    if _root_i < 1 { return -5 }
+    // jawne odmowy: baza, której nasz zapis nie utrzyma (WAL, UNIQUE, CHECK,
+    // FOREIGN KEY, COLLATE, AUTOINCREMENT, dodatkowe indeksy, triggery)
+    g = bt.guard_schema()
+    if g != 0 { return -20 + g }
+    return 0
+}
+
+pub fn affected() -> i64 = _affected
+pub fn in_tx() -> i64 = _txstate
+pub fn writable() -> i64 = _rw
+
+// ---------- transakcje ----------
+fn tx_auto_begin() -> i64 {
+    if _txstate != 0 { return 0 }
+    if wr.lock_write() != 0 { return -1 }
+    if wr.begin() != 0 { wr.unlock(); return -2 }
+    _txstate = 2
+    return 0
+}
+
+fn tx_auto_end() -> i64 {
+    if _txstate != 2 { return 0 }
+    if bt.flush() != 0 { tx_abort(); return -3 }
+    if wr.commit() != 0 { return -4 }
+    wr.unlock()
+    _txstate = 0
+    db.reopen()
+    return 0
+}
+
+// wycofanie transakcji: plik wraca z dziennika, wiec bufor stron jest do wyrzucenia
+fn tx_abort() {
+    if _txstate == 0 { return }
+    wr.rollback()
+    bt.reset_cache()
+    wr.unlock()
+    _txstate = 0
+    db.reopen()
+}
+
+fn exec_tx_begin() -> i64 {
+    if _rw == 0 { wsay("ERR BEGIN: baza otwarta tylko do odczytu\n"); return 40 }
+    if _txstate != 0 { wsay("ERR BEGIN: transakcja juz otwarta\n"); return 51 }
+    if wr.lock_write() != 0 { wsay("ERR BEGIN: nie udalo sie zalozyc blokady\n"); return 52 }
+    if wr.begin() != 0 { wr.unlock(); wsay("ERR BEGIN: nie udalo sie zalozyc dziennika\n"); return 53 }
+    _txstate = 1
+    _affected = 0
+    return 0
+}
+
+fn exec_tx_commit() -> i64 {
+    if _txstate == 0 { wsay("ERR COMMIT: brak otwartej transakcji\n"); return 51 }
+    if bt.flush() != 0 { tx_abort(); wsay("ERR COMMIT: zapis stron\n"); return 54 }
+    if wr.commit() != 0 { wsay("ERR COMMIT: dziennik\n"); return 54 }
+    wr.unlock()
+    _txstate = 0
+    db.reopen()
+    return 0
+}
+
+fn exec_tx_rollback() -> i64 {
+    if _txstate == 0 { wsay("ERR ROLLBACK: brak otwartej transakcji\n"); return 51 }
+    tx_abort()
+    return 0
+}
+
+// ---------- pomocnicze ----------
+// tabela i schemat: DML obsluguje wylacznie ksztalt (id, cat, val, n)
+fn use_table(off: i64, len: i64) -> i64 {
+    root = db.table_p(sys.slice_ptr(_txt[0..4096]) + off, len)
+    if root < 0 { wsay("ERR DML: brak tabeli\n"); return 20 }
+    nc = db.load_schema()
+    if nc != 4 { wsay("ERR DML: obslugiwana jest tylko tabela 4-kolumnowa\n"); return 48 }
+    if db.col_is_pk_alias(0) != 1 { wsay("ERR DML: kolumna 1 musi byc INTEGER PRIMARY KEY\n"); return 48 }
+    if db.schema_type(1) != 2 { wsay("ERR DML: kolumna cat musi byc TEXT\n"); return 48 }
+    if db.schema_type(2) != 1 { wsay("ERR DML: kolumna val musi byc REAL\n"); return 48 }
+    if db.schema_type(3) != 0 { wsay("ERR DML: kolumna n musi byc INTEGER\n"); return 48 }
+    if root != _root_t { wsay("ERR DML: zapis obsluguje tylko tabele t\n"); return 48 }
+    _sncol = nc
+    return 0
+}
+
+fn resolve_where() -> i64 {
+    i = 0
+    loop i < _wc_n {
+        _wc_col[i] = resolve_col(_wc_name_off[i], _wc_name_len[i])
+        if _wc_col[i] == -4 { return -1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// literal do slotu: 0 = ok, -1 = nie literal
+fn lit_value(slot: i64) -> i64 {
+    if _tk[_p] == 2 { _v_kind[slot] = 0; _v_i[slot] = _tv[_p]; _p = _p + 1; return 0 }
+    if _tk[_p] == 3 { _v_kind[slot] = 1; _v_f[slot] = f64_from_parts(_tv[_p], _tl[_p]); _p = _p + 1; return 0 }
+    if _tk[_p] == 4 { _v_kind[slot] = 2; _v_off[slot] = _tv[_p]; _v_len[slot] = _tl[_p]; _p = _p + 1; return 0 }
+    if tok_is_kw(_p, "null") == 1 { _v_kind[slot] = 3; _v_i[slot] = 0; _p = _p + 1; return 0 }
+    if _tk[_p] == 12 {                                   // liczba ujemna: -12 / -1.5
+        _p = _p + 1
+        if _tk[_p] == 2 { _v_kind[slot] = 0; _v_i[slot] = 0 - _tv[_p]; _p = _p + 1; return 0 }
+        if _tk[_p] == 3 { _v_kind[slot] = 1; _v_f[slot] = 0.0 - f64_from_parts(_tv[_p], _tl[_p]); _p = _p + 1; return 0 }
+        return -1
+    }
+    return -1
+}
+
+fn lit_f(slot: i64) -> f64 {
+    if _v_kind[slot] == 1 { return _v_f[slot] }
+    return f64(_v_i[slot])
+}
+
+fn lit_i(slot: i64) -> i64 {
+    if _v_kind[slot] == 1 { return i64(_v_f[slot]) }
+    return _v_i[slot]
+}
+
+fn copy_str(off: i64, len: i64) -> i64 {
+    if len > 4000 { len = 4000 }
+    src = sys.slice_ptr(_txt[0..4096]) + off
+    dst = sys.slice_ptr(_catbuf[0..4096])
+    i = 0
+    loop i < len {
+        __mem_st8(dst + i, __mem_ld8(src + i))
+        i = i + 1
+    }
+    return len
+}
+
+// Zapis może powiększyć plik (nowe strony z podziałów). Czytnik (db) ma własne
+// mmap o rozmiarze z chwili otwarcia — sięgnięcie poza nie kończy się SIGSEGV-em.
+// Sprawdzamy to taniutko (jedno porównanie) przed każdym czytaniem w pętli zapisu.
+fn sync_reader() {
+    if _rw == 1 {
+        if wr.page_count() != db.page_count() { db.reopen() }
+    }
+}
+
+// wiersz po rowidzie -> biezacy rekord (kolumny czytamy przez db.col_*)
+fn read_row(rowid: i64) -> i64 {
+    sync_reader()
+    db.cur_seek(_root_t, rowid)
+    if db.cur_next() != 1 { return -1 }
+    if db.cur_rowid() != rowid { return -1 }
+    return 1
+}
+
+// ---------- INSERT ----------
+fn exec_insert() -> i64 {
+    if _rw == 0 { wsay("ERR INSERT: baza otwarta tylko do odczytu\n"); return 40 }
+    _affected = 0
+    _p = 1
+    if tok_is_kw(_p, "into") == 0 { wsay("ERR INSERT: brak INTO\n"); return 41 }
+    _p = _p + 1
+    if _tk[_p] != 1 { wsay("ERR INSERT: brak nazwy tabeli\n"); return 42 }
+    r = use_table(_tv[_p], _tl[_p])
+    if r != 0 { return r }
+    _p = _p + 1
+    _cseln = 0
+    if _tk[_p] == 8 {
+        _p = _p + 1
+        loop 1 == 1 {
+            if _tk[_p] != 1 { wsay("ERR INSERT: zla lista kolumn\n"); return 43 }
+            c = resolve_col(_tv[_p], _tl[_p])
+            if c == -4 or c < -1 { wsay("ERR INSERT: nieznana kolumna
+"); return 21 }
+            if c == -1 { c = 0 }                      // id = alias rowidu
+            if _cseln >= 8 { wsay("ERR INSERT: za duzo kolumn\n"); return 43 }
+            _csel[_cseln] = c
+            _cseln = _cseln + 1
+            _p = _p + 1
+            if _tk[_p] == 7 { _p = _p + 1 } else { break }
+        }
+        if _tk[_p] != 9 { wsay("ERR INSERT: brak nawiasu zamykajacego\n"); return 44 }
+        _p = _p + 1
+    }
+    if tok_is_kw(_p, "values") == 0 { wsay("ERR INSERT: brak VALUES\n"); return 45 }
+    _p = _p + 1
+    if _tk[_p] != 8 { wsay("ERR INSERT: brak (\n"); return 46 }
+    _p = _p + 1
+    _vn = 0
+    loop 1 == 1 {
+        if lit_value(_vn) != 0 { wsay("ERR INSERT: zly literal\n"); return 47 }
+        if _cseln > 0 { _v_col[_vn] = _csel[_vn] } else { _v_col[_vn] = _vn }
+        _vn = _vn + 1
+        if _vn > 8 { wsay("ERR INSERT: za duzo wartosci\n"); return 47 }
+        if _tk[_p] == 7 { _p = _p + 1 } else { break }
+    }
+    if _tk[_p] != 9 { wsay("ERR INSERT: brak )\n"); return 44 }
+    _p = _p + 1
+    if _tk[_p] != 10 { wsay("ERR INSERT: smieci na koncu instrukcji\n"); return 44 }
+    if _cseln > 0 {
+        if _cseln != _vn { wsay("ERR INSERT: liczba kolumn != liczba wartosci\n"); return 47 }
+    }
+    rowid = 0
+    have_id = 0
+    catp = 0
+    catl = 0
+    catn = 1
+    val = 0.0
+    valn = 1
+    nval = 0
+    haven = 0
+    nnull = 1        // brak kolumny n w liscie => NULL (tak jak w sqlite3)
+    i = 0
+    loop i < _vn {
+        c = _v_col[i]
+        k = _v_kind[i]
+        if c < 0 { wsay("ERR INSERT: kolumna spoza schematu\n"); return 48 }
+        if c == 0 {
+            if k == 0 { rowid = _v_i[i]; have_id = 1 }
+            else if k != 3 { wsay("ERR INSERT: id musi byc liczba calkowita\n"); return 49 }
+        } else if c == 1 {
+            if k == 2 { catp = _v_off[i]; catl = _v_len[i]; catn = 0 }
+            else if k == 3 { catn = 1; catl = 0 }
+            else { wsay("ERR INSERT: cat musi byc tekstem\n"); return 49 }
+        } else if c == 2 {
+            if k == 1 { val = _v_f[i]; valn = 0 }
+            else if k == 0 { val = f64(_v_i[i]); valn = 0 }
+            else if k == 3 { valn = 1 }
+            else { wsay("ERR INSERT: val musi byc liczba\n"); return 49 }
+        } else if c == 3 {
+            if k == 0 { nval = _v_i[i]; haven = 1; nnull = 0 }
+            else if k == 3 { nnull = 1 }        // jawne NULL
+            else { wsay("ERR INSERT: n musi byc liczba calkowita\n"); return 49 }
+        } else { wsay("ERR INSERT: kolumna spoza schematu\n"); return 48 }
+        i = i + 1
+    }
+    // Kolumna indeksowana moze byc NULL: wpis w indeksie ma wtedy serial type 0
+    // i sortuje przed wszystkimi wartosciami (tak jak w sqlite3).
+    if tx_auto_begin() != 0 { wsay("ERR INSERT: nie mozna zalozyc transakcji\n"); return 55 }
+    if have_id == 0 {
+        rowid = bt.max_rowid(_root_t) + 1
+        if rowid < 1 { rowid = 1 }
+    }
+    ce = catp + catl
+    if catn == 0 {
+        r = bt.insert_row_ex(_root_t, _root_i, rowid, _txt[catp..ce], 0, val, valn, nval, nnull)
+    } else {
+        r = bt.insert_row_ex(_root_t, _root_i, rowid, _txt[catp..ce], 1, val, valn, nval, nnull)
+    }
+    if r != 0 {
+        tx_abort()
+        wsay("ERR INSERT: bt.insert_row = ")
+        wi(r)
+        wsay("\n")
+        return 50
+    }
+    _affected = 1
+    if tx_auto_end() != 0 { wsay("ERR INSERT: commit\n"); return 56 }
+    return 0
+}
+
+// ---------- UPDATE ----------
+// Porcja rowidow pasujacych do WHERE (maks. 65536 na raz). Wznowienie: `after`
+// to ostatni przetworzony rowid — skan startuje od rowid+1, wiec kazdy wiersz
+// ogladamy dokladnie raz, nawet gdy UPDATE zmienia wartosci.
+fn collect_batch(have_after: i64, after: i64) -> i64 {
+    sync_reader()
+    _rn = 0
+    _use_idx = 0
+    _ix_ord = 0
+    _ix_cov = 0
+    _ix_ocol = -1
+    _root = _root_t
+    rowid_range()
+    if have_after == 1 {
+        if _w_seek_on == 0 or after + 1 > _w_seek { _w_seek = after + 1; _w_seek_on = 1 }
+    }
+    scan_begin()
+    loop scan_next() == 1 {
+        if scan_done() == 1 { break }
+        if row_matches() == 1 {
+            if _rn >= BATCH { break }        // porcja pelna: reszta w nastepnym przebiegu
+            _rows[_rn] = db.cur_rowid()
+            _rn = _rn + 1
+        }
+    }
+    return _rn
+}
+
+// W trakcie transakcji bt trzyma brudne strony w buforze, a czytnik (db) czyta
+// z pliku. Zeby kolejna porcja WHERE widziala zmiany wprowadzone przed chwila,
+// zrzucamy bufor do pliku i mapujemy plik od nowa. Dziennik ma stan sprzed
+// transakcji, wiec ROLLBACK nadal cofa calosc.
+fn flush_for_reader() {
+    bt.flush()
+    db.reopen()
+}
+
+fn apply_update(rowid: i64) -> i64 {
+    if read_row(rowid) != 1 { return -1 }
+    catl = db.col_text(1, sys.slice_ptr(_catbuf[0..4096]), 4000)
+    catn = 0
+    if db.is_null(1) == 1 { catn = 1; catl = 0 }
+    val = db.col_f64(2)
+    valn = 0
+    if db.is_null(2) == 1 { valn = 1; val = 0.0 }
+    nv = db.col_int(3)
+    nvn = 0
+    if db.is_null(3) == 1 { nvn = 1; nv = 0 }
+    s = 0
+    loop s < _s_n {
+        c = _s_col[s]
+        m = _s_mode[s]
+        k = _v_kind[s]
+        if c == 1 {
+            if m != 0 { return -2 }
+            if k == 2 { catl = copy_str(_v_off[s], _v_len[s]); catn = 0 }
+            else if k == 3 { catn = 1; catl = 0 }
+            else { return -3 }
+        } else if c == 2 {
+            if k == 3 { valn = 1; val = 0.0 } else {
+                lf = lit_f(s)
+                if m == 0 { val = lf; valn = 0 }
+                else if m == 1 { val = val + lf; valn = 0 }
+                else if m == 2 { val = val - lf; valn = 0 }
+                else if m == 3 { val = val * lf; valn = 0 }
+                else { if lf == 0.0 { return -4 }; val = val / lf; valn = 0 }
+            }
+        } else {
+            if k == 3 { nvn = 1; nv = 0; s = s + 1 } else {
+            lv = lit_i(s)
+            nvn = 0
+            if m == 0 { nv = lv }
+            else if m == 1 { nv = nv + lv }
+            else if m == 2 { nv = nv - lv }
+            else if m == 3 { nv = nv * lv }
+            else { if lv == 0 { return -4 }; nv = nv / lv }
+            }
+        }
+        s = s + 1
+    }
+    if catn == 0 {
+        return bt.update_row_ex(_root_t, _root_i, rowid, _catbuf[0..catl], 0, val, valn, nv, nvn)
+    }
+    return bt.update_row_ex(_root_t, _root_i, rowid, _catbuf[0..catl], 1, val, valn, nv, nvn)
+}
+
+fn exec_update() -> i64 {
+    if _rw == 0 { wsay("ERR UPDATE: baza otwarta tylko do odczytu\n"); return 40 }
+    _affected = 0
+    _p = 1
+    if _tk[_p] != 1 { wsay("ERR UPDATE: brak nazwy tabeli\n"); return 42 }
+    r = use_table(_tv[_p], _tl[_p])
+    if r != 0 { return r }
+    _p = _p + 1
+    if tok_is_kw(_p, "set") == 0 { wsay("ERR UPDATE: brak SET\n"); return 41 }
+    _p = _p + 1
+    _s_n = 0
+    loop 1 == 1 {
+        if _tk[_p] != 1 { wsay("ERR UPDATE: zla kolumna w SET\n"); return 43 }
+        c = resolve_col(_tv[_p], _tl[_p])
+        if c == -4 or c < -1 { wsay("ERR UPDATE: nieznana kolumna w SET\n"); return 21 }
+        if c <= 0 { wsay("ERR UPDATE: nie zmieniamy id (alias rowidu)\n"); return 49 }
+        _p = _p + 1
+        if _tk[_p] != 5 { wsay("ERR UPDATE: brak =\n"); return 43 }
+        if _tv[_p] != 0 { wsay("ERR UPDATE: w SET dozwolone jest tylko =\n"); return 43 }
+        _p = _p + 1
+        mode = 0
+        if tok_is_kw(_p, "null") == 1 {
+            mode = 0                                    // SET kol = NULL
+        } else if _tk[_p] == 1 {
+            cc = resolve_col(_tv[_p], _tl[_p])
+            if cc != c { wsay("ERR UPDATE: po prawej moze byc tylko ta sama kolumna\n"); return 49 }
+            _p = _p + 1
+            if _tk[_p] == 11 { mode = 1 }
+            else if _tk[_p] == 12 { mode = 2 }
+            else if _tk[_p] == 6 { mode = 3 }
+            else if _tk[_p] == 13 { mode = 4 }
+            else { wsay("ERR UPDATE: dozwolone + - * /\n"); return 49 }
+            _p = _p + 1
+        }
+        if lit_value(_s_n) != 0 { wsay("ERR UPDATE: zly literal\n"); return 47 }
+        _s_col[_s_n] = c
+        _s_mode[_s_n] = mode
+        _s_n = _s_n + 1
+        if _s_n > 8 { wsay("ERR UPDATE: za duzo przypisan\n"); return 43 }
+        if _tk[_p] == 7 { _p = _p + 1 } else { break }
+    }
+    _wc_n = 0
+    if tok_is_kw(_p, "where") == 1 {
+        _p = _p + 1
+        if parse_where() != 0 { wsay("ERR UPDATE: zle WHERE\n"); return 10 }
+    }
+    if _tk[_p] != 10 { wsay("ERR UPDATE: smieci na koncu instrukcji\n"); return 44 }
+    if resolve_where() != 0 { wsay("ERR UPDATE: nieznana kolumna w WHERE\n"); return 21 }
+    _after = 0
+    _have_after = 0
+    loop 1 == 1 {
+        nc = collect_batch(_have_after, _after)
+        if nc < 0 { wsay("ERR UPDATE: za duzo wierszy w porcji\n"); return 57 }
+        if nc == 0 { break }
+        if _txstate == 0 {
+            if tx_auto_begin() != 0 { wsay("ERR UPDATE: nie mozna zalozyc transakcji\n"); return 55 }
+        }
+        i = 0
+        loop i < _rn {
+            r = apply_update(_rows[i])
+            if r != 0 {
+                tx_abort()
+                wsay("ERR UPDATE: bt.update_row = ")
+                wi(r)
+                wsay(" rowid=")
+                wi(_rows[i])
+
+                wsay(" porcja=")
+                wi(_after)
+                wsay("\n")
+                return 50
+            }
+            i = i + 1
+        }
+        _affected = _affected + _rn
+        if _rn < BATCH { break }
+        _after = _rows[_rn - 1]
+        _have_after = 1
+        flush_for_reader()
+    }
+    if tx_auto_end() != 0 { wsay("ERR UPDATE: commit\n"); return 56 }
+    return 0
+}
+
+// ---------- DELETE ----------
+fn exec_delete() -> i64 {
+    if _rw == 0 { wsay("ERR DELETE: baza otwarta tylko do odczytu\n"); return 40 }
+    _affected = 0
+    _p = 1
+    if tok_is_kw(_p, "from") == 0 { wsay("ERR DELETE: brak FROM\n"); return 41 }
+    _p = _p + 1
+    if _tk[_p] != 1 { wsay("ERR DELETE: brak nazwy tabeli\n"); return 42 }
+    r = use_table(_tv[_p], _tl[_p])
+    if r != 0 { return r }
+    _p = _p + 1
+    _wc_n = 0
+    if tok_is_kw(_p, "where") == 1 {
+        _p = _p + 1
+        if parse_where() != 0 { wsay("ERR DELETE: zle WHERE\n"); return 10 }
+    }
+    if _tk[_p] != 10 { wsay("ERR DELETE: smieci na koncu instrukcji\n"); return 44 }
+    if resolve_where() != 0 { wsay("ERR DELETE: nieznana kolumna w WHERE\n"); return 21 }
+    _after = 0
+    _have_after = 0
+    loop 1 == 1 {
+        nc = collect_batch(_have_after, _after)
+        if nc < 0 { wsay("ERR DELETE: za duzo wierszy w porcji\n"); return 57 }
+        if nc == 0 { break }
+        if _txstate == 0 {
+            if tx_auto_begin() != 0 { wsay("ERR DELETE: nie mozna zalozyc transakcji\n"); return 55 }
+        }
+        i = 0
+        loop i < _rn {
+            r = bt.delete_row(_root_t, _root_i, _rows[i])
+            if r != 0 {
+                tx_abort()
+                wsay("ERR DELETE: bt.delete_row = ")
+                wi(r)
+                wsay("\n")
+                return 50
+            }
+            i = i + 1
+        }
+        _affected = _affected + _rn
+        if _rn < BATCH { break }
+        _after = _rows[_rn - 1]
+        _have_after = 1
+        flush_for_reader()
+    }
+    if tx_auto_end() != 0 { wsay("ERR DELETE: commit\n"); return 56 }
+    return 0
 }
 
 // ---------- wykonanie ----------
 var _res_rows: i64
 
+// Dyspozytor instrukcji. Kazda instrukcja jest niezalezna: lexer i parser
+// startuja od zera, wiec stan SELECT-a nie przecieka do DML-a i odwrotnie.
 pub fn run_query(src: i64, len: i64) -> i64 {
-    _src = src
+    _qsrc = src
     _srclen = len
     lex(src, len)
+    if _tovf == 1 {
+        // Zapisy tworzymy tylko dla rekordow mieszczacych sie w komorce strony
+        // (payload <= usableSize-35); rekord z overflow wymagalby stron overflow
+        // w zapisie, ktorych jeszcze nie piszemy. Literal > ~4000 B i tak sie
+        // nie zmiesci w buforze instrukcji.
+        wsay("ERR instrukcja nie miesci sie w buforze 4096 B — literaly tekstowe dluzsze niz ~4000 B nieobslugiwane\n")
+        return 31
+    }
+    if _tn == 0 { wsay("ERR puste zapytanie\n"); return 2 }
+    if tok_is_kw(0, "select") == 1 { return exec_select() }
+    if tok_is_kw(0, "insert") == 1 { return exec_insert() }
+    if tok_is_kw(0, "update") == 1 { return exec_update() }
+    if tok_is_kw(0, "delete") == 1 { return exec_delete() }
+    if tok_is_kw(0, "begin") == 1 { return exec_tx_begin() }
+    if tok_is_kw(0, "commit") == 1 { return exec_tx_commit() }
+    if tok_is_kw(0, "rollback") == 1 { return exec_tx_rollback() }
+    wsay("ERR nieznana instrukcja (SELECT/INSERT/UPDATE/DELETE/BEGIN/COMMIT/ROLLBACK)\n")
+    return 30
+}
+
+fn exec_select() -> i64 {
     rc = parse()
-    if rc != 0 { wr("ERR parser "); wi(rc); wr("\n"); return rc }
+    if rc != 0 {
+        if rc == 11 { wsay("ERR IN: oczekiwano listy literalow w nawiasach (max 16)\n"); return rc }
+        if rc == 12 { wsay("ERR LIKE: oczekiwano wzorca w apostrofach\n"); return rc }
+        if rc == 19 { wsay("ERR HAVING: oczekiwano <agregat> <op> <liczba> [AND ...] (tekst nieobslugiwany)\n"); return rc }
+        if rc == 13 {
+            wsay("ERR LIKE: obslugiwany tylko wzorzec 'prefiks%' albo dokladny tekst (bez _ i bez % w srodku)\n")
+            return rc
+        }
+        wsay("ERR parser "); wi(rc); wsay("\n"); return rc
+    }
     // tabela
     tbuf = sys.slice_ptr(_txt[0..4096]) + _tname_off
     root = db.table_p(tbuf, _tname_len)
-    if root < 0 { wr("ERR brak tabeli\n"); return 20 }
-    _ncol = db.load_schema()
-    if resolve_all() != 0 { wr("ERR nieznana kolumna\n"); return 21 }
+    if root < 0 { wsay("ERR brak tabeli\n"); return 20 }
+    _sncol = db.load_schema()
+    if resolve_all() != 0 { wsay("ERR nieznana kolumna\n"); return 21 }
+    if _hv_on == 1 {
+        if hv_bind() != 0 { wsay("ERR HAVING: nieznana kolumna agregatu\n"); return 21 }
+    }
+    if agg_types_ok() == 1 {
+        wsay("ERR sum/min/max/avg na kolumnie tekstowej nieobslugiwany (liczylibysmy 0 zamiast wartosci)\n")
+        return 29
+    }
     _root = root
     plan_index(tbuf, _tname_len)
     // czy agregat?
@@ -1258,18 +2754,22 @@ pub fn run_query(src: i64, len: i64) -> i64 {
     need_sort = 0
     if isagg == 0 and _ob_col >= 0 { need_sort = 1 }
     if _ob_col == -1 { need_sort = 0 }
+    // ORDER BY rowid/id DESC: skan tabeli idzie naturalnie ROSNĄCO, więc bez
+    // sortowania wynik był w złej kolejności (cicho błędny — wyszedł przy
+    // `SELECT id, n FROM t WHERE n <> 999 ORDER BY id DESC LIMIT 4`)
+    if _ob_col == -1 and _ob_desc == 1 { need_sort = 1 }
     if _ix_ord == 1 { need_sort = 0 }   // indeks już daje żądaną kolejność
 
     if _gb_on == 1 {
-        if resolve_group() != 0 { wr("ERR zla kolumna GROUP BY\n"); return 23 }
-        if isagg == 0 { wr("ERR GROUP BY bez agregatu\n"); return 24 }
+        if resolve_group() != 0 { wsay("ERR zla kolumna GROUP BY\n"); return 23 }
+        if isagg == 0 { wsay("ERR GROUP BY bez agregatu\n"); return 24 }
         i = 0
         bad = 0
         loop i < _pj_n {
             if _pj_kind[i] == 0 and _pj_col[i] != _gb_col { bad = 1 }
             i = i + 1
         }
-        if bad == 1 { wr("ERR kolumna spoza GROUP BY\n"); return 25 }
+        if bad == 1 { wsay("ERR kolumna spoza GROUP BY\n"); return 25 }
         if group_hash() == 1 { return 0 }
         // wariant zapasowy: sortujemy po kluczu grupy i agregujemy grupa po grupie
         _sn = 0
@@ -1279,7 +2779,7 @@ pub fn run_query(src: i64, len: i64) -> i64 {
         scan_begin()
         loop scan_next() == 1 {
             if scan_done() == 1 { break }
-            if row_matches() == 1 { srt_push(key_of(_gb_col), db.cur_rec(), db.cur_rowid()) }
+            if row_matches() == 1 { srt_push(key_of(_gb_col), db.pin_rec(), db.cur_rowid()) }
         }
         heap_sort(_sn)
         pbuf = sys.slice_ptr(_srt[0..8388608])
@@ -1289,22 +2789,47 @@ pub fn run_query(src: i64, len: i64) -> i64 {
         frec = 0
         frow = 0
         ngroups = 0
+        out = 0
         loop r < _sn {
             k = __mem_ld64(pbuf + r * 32)
             if have == 0 or k != curkey {
-                if have == 1 { print_group(frec, frow); ngroups = ngroups + 1 }
+                if have == 1 {
+                    ok = 1
+                    if _hv_on == 1 { if hv_ok_agg() == 0 { ok = 0 } }
+                    if ok == 1 {
+                        if _off > 0 {
+                            _off = _off - 1
+                        } else {
+                            print_group(frec, frow)
+                            out = out + 1
+                        }
+                    }
+                    ngroups = ngroups + 1
+                    if _lim >= 0 and out >= _lim { break }
+                }
                 agg_reset_all()
                 curkey = k
                 frec = __mem_ld64(pbuf + r * 32 + 16)
                 frow = __mem_ld64(pbuf + r * 32 + 24)
                 have = 1
             }
-            db.use_rec_rowid(__mem_ld64(pbuf + r * 32 + 16), __mem_ld64(pbuf + r * 32 + 24))
+            use_pinned(__mem_ld64(pbuf + r * 32 + 16), __mem_ld64(pbuf + r * 32 + 24))
             agg_add_all()
             r = r + 1
         }
-        if have == 1 { print_group(frec, frow); ngroups = ngroups + 1 }
-        _res_rows = ngroups
+        if have == 1 {
+            ok = 1
+            if _hv_on == 1 { if hv_ok_agg() == 0 { ok = 0 } }
+            if ok == 1 {
+                if _off > 0 {
+                    _off = _off - 1
+                } else {
+                    if _lim < 0 or out < _lim { print_group(frec, frow); out = out + 1 }
+                }
+            }
+            ngroups = ngroups + 1
+        }
+        _res_rows = out
         return 0
     }
 
@@ -1316,7 +2841,7 @@ pub fn run_query(src: i64, len: i64) -> i64 {
             if _pj_kind[i] == 0 { mixed = 1 }
             i = i + 1
         }
-        if mixed == 1 { wr("ERR: mieszanie kolumn z agregatami wymaga GROUP BY (nieobslugiwane)\n"); return 22 }
+        if mixed == 1 { wsay("ERR: mieszanie kolumn z agregatami wymaga GROUP BY (nieobslugiwane)\n"); return 22 }
         rowid_range()
         agg_reset_all()
         scan_begin()
@@ -1324,9 +2849,20 @@ pub fn run_query(src: i64, len: i64) -> i64 {
             if scan_done() == 1 { break }
             if row_matches() == 1 { agg_add_all() }
         }
+        if _hv_on == 1 { if hv_ok_agg() == 0 { _res_rows = 0; return 0 } }
+        if _lim == 0 or _off > 0 {
+            // LIMIT 0 / OFFSET przy jednym wierszu agregatu — nie ma czego wypisać
+            _res_rows = 0
+            return 0
+        }
         agg_print_all()
         _res_rows = 1
         return 0
+    }
+
+    if _distinct == 1 and (isagg == 1 or _gb_on == 1) {
+        wsay("ERR DISTINCT razem z agregatami/GROUP BY nieobslugiwany\n")
+        return 28
     }
 
     // projekcja: rozwiń *
@@ -1336,7 +2872,7 @@ pub fn run_query(src: i64, len: i64) -> i64 {
     loop i < _pj_n {
         if _pj_col[i] == -2 {
             c = 0
-            loop c < _ncol {
+            loop c < _sncol {
                 cols[ncols] = c
                 ncols = ncols + 1
                 c = c + 1
@@ -1347,61 +2883,113 @@ pub fn run_query(src: i64, len: i64) -> i64 {
         }
         i = i + 1
     }
+    // sygnatura DISTINCT liczona po kolumnach rzutowanych
+    _dsn = ncols
+    i = 0
+    loop i < ncols {
+        _dsigc[i] = cols[i]
+        i = i + 1
+    }
+    kcol = _ob_col
+    if _distinct == 1 {
+        // DISTINCT rozstrzyga zbiór sygnatur, a nie porównanie z poprzednikiem —
+        // kolejność wynikania zostaje taka jak przy ORDER BY (albo skanu)
+        dsig_reset()
+    }
 
     if need_sort == 1 {
         _sn = 0
         _topk = 0
-        if _lim > 0 { _topk = _lim }
+        // top-N: kopiec musi pomieścić OFFSET + LIMIT wierszy, bo OFFSET-ę odsiewamy
+        // dopiero przy wypisie (i tak musimy znać pierwsze `_off` wierszy wyniku).
+        // Przy DISTINCT top-N nie działa: po scaleniu duplikatów wierszy może zostać
+        // mniej niż LIMIT, więc kopiec musi pomieścić wszystko.
+        if _lim > 0 and _distinct == 0 { _topk = _lim + _off }
         _srt_txt = 0
-        if db.schema_type(_ob_col) == 2 { _srt_txt = 1 }
+        srtk_reset()
+        if kcol >= 0 { if db.schema_type(kcol) == 2 { _srt_txt = 1 } }
         rowid_range()
         scan_begin()
         loop scan_next() == 1 {
             if scan_done() == 1 { break }
             if row_matches() == 1 {
+                // db.pin_rec() zwraca 0 dla rekordów z overflow — sortownik trzyma
+                // wtedy sam rowid, a wiersz jest wczytywany ponownie przy wypisie.
                 if _srt_txt == 1 {
-                    srt_push_txt(_ob_col, db.cur_rec(), db.cur_rowid())
+                    srt_push_txt(kcol, db.pin_rec(), db.cur_rowid())
                 } else {
-                    srt_push4(key_of(_ob_col), 0, db.cur_rec(), db.cur_rowid())
+                    if kcol == -1 {
+                        // klucz sortowania = rowid (ORDER BY rowid / id)
+                        srt_push4(db.cur_rowid(), 0, db.pin_rec(), db.cur_rowid())
+                    } else {
+                        srt_push4(key_of(kcol), 0, db.pin_rec(), db.cur_rowid())
+                    }
                 }
             }
         }
+        if _srtk_full == 1 {
+            wsay("ERR za duzo tekstu z rekordow dluzszych niz strona do posortowania naraz\n")
+            return 27
+        }
         heap_sort(_sn)
-        lim = _sn
-        if _lim >= 0 and _lim < lim { lim = _lim }
         r = 0
-        loop r < lim {
+        out = 0
+        skip = _off
+        loop r < _sn {
             p = sys.slice_ptr(_srt[0..8388608])
-            db.use_rec_rowid(__mem_ld64(p + r * 32 + 16), __mem_ld64(p + r * 32 + 24))
-            c = 0
-            loop c < ncols {
-                if c > 0 { wr("|") }
-                print_cell(cols[c])
-                c = c + 1
+            use_pinned(__mem_ld64(p + r * 32 + 16), __mem_ld64(p + r * 32 + 24))
+            dup = 0
+            if _distinct == 1 {
+                row_sig()
+                if dsig_seen() == 1 { dup = 1 }
             }
-            wr("\n")
+            if dup == 0 {
+                if skip > 0 {
+                    skip = skip - 1
+                } else {
+                    if _lim >= 0 and out >= _lim { break }
+                    c = 0
+                    loop c < ncols {
+                        if c > 0 { wsay("|") }
+                        print_cell(cols[c])
+                        c = c + 1
+                    }
+                    wsay("\n")
+                    out = out + 1
+                }
+            }
             r = r + 1
         }
-        _res_rows = lim
+        _res_rows = out
         return 0
     }
 
     // strumieniowo (kolejność rowid = naturalna)
     printed = 0
+    skipped = 0
     rowid_range()
     scan_begin()
     loop scan_next() == 1 {
         if scan_done() == 1 { break }
         if _lim >= 0 and printed >= _lim { break }
         if row_matches() == 1 {
-            c = 0
-            loop c < ncols {
-                if c > 0 { wr("|") }
-                print_cell(cols[c])
-                c = c + 1
+            dup = 0
+            if _distinct == 1 {
+                row_sig()
+                if dsig_seen() == 1 { dup = 1 }
             }
-            wr("\n")
-            printed = printed + 1
+            if dup == 1 { } else if skipped < _off {
+                skipped = skipped + 1
+            } else {
+                c = 0
+                loop c < ncols {
+                    if c > 0 { wsay("|") }
+                    print_cell(cols[c])
+                    c = c + 1
+                }
+                wsay("\n")
+                printed = printed + 1
+            }
         }
     }
     _res_rows = printed

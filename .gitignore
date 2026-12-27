@@ -4,3 +4,5 @@ build/
 *.db-shm
 *.o
 *.suef
+# generowane patche etapów trzymamy poza repo (duże, odtwarzalne)
+export/stratasql-*.patch

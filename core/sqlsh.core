@@ -1,0 +1,121 @@
+// sqlsh.core — powłoka SQL do etapu 5.4 (DML i transakcje z poziomu SQL-a).
+//
+//   build/sqlsh <baza> <skrypt>    — instrukcja na linię (średnik na końcu dozwolony)
+//   build/sqlsh <baza>             — instrukcje ze standardowego wejścia
+//
+// Linie zaczynające się od '#' są komentarzami. Po każdej instrukcji wypisujemy
+// liczbę zmienionych wierszy tylko wtedy, gdy zapytamy o to wprost (tryb -v).
+// Domyślnie wyjście jest takie jak `sqlite3` przy DML: nic.
+import std.sys
+import std.os
+import sql
+
+buf _src[65536]
+buf _one[8192]
+
+fn wr_txt(t: []u8) {
+    sys.write(1, sys.slice_ptr(t), t.len)
+}
+
+fn spi(v: i64) {
+    print(v)
+}
+
+// Wykonuje skrypt STRUMIENIOWO: bufor 64 KiB to za mało na dłuższe skrypty
+// (wcześniej skrypt 5000 instrukcji ucinał się po ~983 liniach, bez ostrzeżenia).
+// Czytamy porcję, wykonujemy wszystkie pełne linie, resztę przenosimy na początek.
+fn run_stream(fd: i64) -> i64 {
+    kept = 0
+    errs = 0
+    eof = 0
+    loop eof == 0 {
+        capacity = 65535 - kept
+        if capacity <= 0 {
+            wr_txt("sqlsh: linia dluzsza niz bufor skryptu\n")
+            return -1
+        }
+        n = sys.read(fd, sys.slice_ptr(_src[0..65536]) + kept, capacity)
+        if n <= 0 { eof = 1 }
+        total = kept + n
+        st = 0
+        i = 0
+        loop i < total {
+            if __mem_ld8(sys.slice_ptr(_src[0..65536]) + i) == 10 {
+                r = run_line(st, i)
+                if r != 0 { errs = errs + 1 }
+                st = i + 1
+            }
+            i = i + 1
+        }
+        rem = total - st
+        i = 0
+        loop i < rem {
+            __mem_st8(sys.slice_ptr(_src[0..65536]) + i, __mem_ld8(sys.slice_ptr(_src[0..65536]) + st + i))
+            i = i + 1
+        }
+        kept = rem
+    }
+    if kept > 0 {
+        r = run_line(0, kept)
+        if r != 0 { errs = errs + 1 }
+    }
+    return errs
+}
+
+// wykonaj jedną linię [st, en)
+fn run_line(st: i64, en: i64) -> i64 {
+    // obetnij białe znaki z przodu
+    loop st < en {
+        c = __mem_ld8(sys.slice_ptr(_src[0..65536]) + st)
+        if c == 32 or c == 9 or c == 13 { st = st + 1 } else { break }
+    }
+    // obetnij białe znaki i średniki z końca
+    loop en > st {
+        c = __mem_ld8(sys.slice_ptr(_src[0..65536]) + en - 1)
+        if c == 32 or c == 9 or c == 13 or c == 59 { en = en - 1 } else { break }
+    }
+    if en <= st { return 0 }
+    if __mem_ld8(sys.slice_ptr(_src[0..65536]) + st) == 35 { return 0 }   // '#'
+    return sql.run_query(sys.slice_ptr(_src[0..65536]) + st, en - st)
+}
+
+db_path = os.argv(1)
+rc = sql.open_rw(db_path)
+if rc != 0 {
+    wr_txt("sqlsh: nie moge otworzyc bazy do zapisu: ")
+    // kody z sql.open_rw — sam numer nic nie mówi, a najczęstsza pomyłka
+    // to baza bez tabeli `t` i indeksu `idx_n` (np. utworzona samym sqlite3)
+    if rc == -1 { wr_txt("nie da sie otworzyc pliku lub zalozyc dziennika") }
+    if rc == -2 { wr_txt("nie da sie zainicjowac bufora stron") }
+    if rc == -3 { wr_txt("to nie jest baza SQLite (zly nagłówek)") }
+    if rc == -4 { wr_txt("brak tabeli `t` w schemacie — zrob `make db`") }
+    if rc == -5 { wr_txt("brak indeksu `idx_n` w schemacie — zrob `make db`") }
+    // etap 5.7: jawne odmowy — zapis obsługuje dokładnie jedną tabelę i jeden indeks
+    if rc == -21 { wr_txt("baza w trybie WAL — zapisujemy tylko z dziennikiem rollback") }
+    if rc == -22 { wr_txt("tabela `t` jest WITHOUT ROWID — nie obslugujemy") }
+    if rc == -23 { wr_txt("tabela `t` ma dodatkowy indeks — nie utrzymamy go") }
+    if rc == -24 { wr_txt("tabela `t` ma trigger — nie utrzymamy go") }
+    if rc == -25 { wr_txt("tabela `t` ma ograniczenie CHECK — nie sprawdzimy go") }
+    if rc == -26 { wr_txt("tabela `t` ma klucz obcy — nie sprawdzimy go") }
+    if rc == -27 { wr_txt("kolumna z COLLATE — nie odtworzymy porzadku sortowania") }
+    if rc == -28 { wr_txt("AUTOINCREMENT — nie utrzymamy tabeli sqlite_sequence") }
+    if rc == -29 { wr_txt("UNIQUE w definicji tabeli — nie utrzymamy indeksu unikalnosci") }
+    if rc == -30 { wr_txt("indeks `idx_n` jest wielokolumnowy — nie utrzymamy go") }
+    wr_txt("\nsqlsh: kod bledu: ")
+    if rc < 0 { spi(0 - rc) } else { spi(rc) }
+    exit(2)
+}
+
+errs = 0
+if os.argc() > 2 {
+    fd = sys.open(sys.slice_ptr(os.argv(2)), 0, 0)
+    if fd < 0 { wr_txt("sqlsh: nie moge otworzyc skryptu\n"); exit(2) }
+    errs = run_stream(fd)
+    sys.close(fd)
+} else {
+    errs = run_stream(0)
+}
+
+if errs < 0 { exit(2) }
+if errs > 0 { exit(1) }
+exit(0)

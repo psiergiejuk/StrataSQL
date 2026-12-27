@@ -203,6 +203,10 @@ pub fn begin() -> i64 {
     _joff = 512
     _ndirty = 0
     _jdirty = 0
+    // Punkt powrotu to stan z chwili BEGIN, a nie z otwarcia pliku: po commicie
+    // poprzedniej transakcji plik mógł urosnąć i rollback musi przyciąć dokładnie
+    // do tej granicy (wcześniej ucinał strony przydzielone w poprzednich transakcjach).
+    _orig_npage = _npage
     _intx = 1
     return 0
 }

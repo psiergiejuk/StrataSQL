@@ -58,10 +58,25 @@ var _divkey: i64
 
 buf _cell[65536]
 buf _cell2[65536]
-buf _f8[4]              // 8 bajtów oglądane jako f64 (tak jak w db.core)
+buf _nk[4096]              // 5.6: komórka rodzica przy rozlewaniu liścia
+var _ipar: i64             // 5.6: strona-rodzic liścia, do którego schodzimy
+var _ici: i64              // 5.6: indeks dziecka w tym rodzicu
+buf _pkey[4096]
+buf _ktmp[4096]
+buf _kstk[24576]
+var _kstl: [8]i64
+var _kstn: i64
+var _klen: i64
+buf _pred[4096]
+buf _succ[4096]            // klucz-następca przy usuwaniu klucza promowanego
+buf _btf8[4]              // 8 bajtów oglądane jako f64 (tak jak w db.core)
 buf _payload[65536]
 var _kn: i64            // klucz indeksu: kolumna n
 var _kr: i64            // klucz indeksu: rowid
+var _knull: i64         // klucz indeksu: kolumna n jest NULL (serial type 0)
+var _gn_null: i64       // row_n: kolumna n wiersza jest NULL
+var _gn_val: i64        // row_n: wartosc kolumny n
+var _gn_ok: i64         // row_n: wiersz istnieje
 
 fn be16(p: i64) -> i64 = (__mem_ld8(p) << 8) | __mem_ld8(p + 1)
 
@@ -189,6 +204,7 @@ pub fn flush() -> i64 {
 
 pub fn cache_used() -> i64 = _cn
 
+
 fn vlen(p: i64) -> i64 {
     i = 0
     loop i < 9 {
@@ -255,12 +271,15 @@ fn ser_len(st: i64) -> i64 {
     return 0
 }
 
-// długość komórki (jak w pgtest.core)
-fn local_len(P: i64, U: i64) -> i64 {
-    if P <= U { return P }
-    M = ((U - 12) * 32) / 255 - 23
-    if P <= M { return P }
-    return M + ((P - M) % (U - 4))
+// Ile bajtów payloadu leży w komórce (reszta w stronach overflow).
+// Wzór SQLite: próg = max dla danego typu strony, a gdy wynik nie mieści się
+// pod progiem, lokalna porcja spada do min = (usable-12)*32/255 - 23.
+fn local_len(P: i64, maxL: i64) -> i64 {
+    if P <= maxL { return P }
+    minL = ((_psz - 12) * 32) / 255 - 23
+    n = minL + ((P - minL) % (_psz - 4))
+    if n > maxL { n = minL }
+    return n
 }
 
 fn cell_len(p: i64, t: i64) -> i64 {
@@ -337,9 +356,38 @@ fn a_del(pos: i64) -> i64 {
 
 fn a_ptr(pos: i64) -> i64 = sys.slice_ptr(_sa[0..65536]) + _ao[pos]
 
+// suma długości komórek 0..to-1 (a_del nie zwalnia _au, więc potrzebne osobno)
+fn a_sum(to: i64) -> i64 {
+    t = 0
+    i = 0
+    loop i < to {
+        t = t + _al[i]
+        i = i + 1
+    }
+    return t
+}
+
+// Uwaga: a_del NIE zwalnia miejsca w _sa (przesuwa tylko tablice), więc _au nie
+// jest miarą zajętego miejsca po usunięciach. Liczymy sumę długości komórek.
 fn a_fits(pg: i64) -> i64 {
-    tot = hbar(_at) + 2 * _an + _au
-    return i64(tot + phoff(pg) <= _psz)
+    tot = hbar(_at) + 2 * _an + phoff(pg)
+    i = 0
+    loop i < _an {
+        tot = tot + _al[i]
+        i = i + 1
+    }
+    return i64(tot <= _psz)
+}
+
+// czy zmieści się strona, gdy komórkę `ci` zastąpimy komórką o długości newlen
+fn a_fits_if(ci: i64, newlen: i64, pg: i64) -> i64 {
+    tot = hbar(_at) + 2 * _an + phoff(pg) + newlen
+    i = 0
+    loop i < _an {
+        if i != ci { tot = tot + _al[i] }
+        i = i + 1
+    }
+    return i64(tot <= _psz)
 }
 
 fn a_load(pg: i64) -> i64 {
@@ -360,6 +408,17 @@ fn a_load(pg: i64) -> i64 {
         i = i + 1
     }
     return 0
+}
+
+buf _key2[4096]
+
+// kopia komórki i-tej bez 4-bajtowego wskaźnika dziecka, czyli [varint][payload]
+fn a_pay_copy(i: i64, dst: i64) -> i64 {
+    L = _al[i] - 4
+    if L <= 0 { return 0 }
+    if L > 4000 { return -1 }
+    cpy(dst, a_ptr(i) + 4, L)
+    return L
 }
 
 fn a_write(pg: i64) -> i64 {
@@ -529,7 +588,7 @@ fn alloc_page() -> i64 {
                     }
                     st32(p1 + 36, nfree - 1)
                     mark_dirty(1)
-                    return pg
+                                    return pg
                 }
                 // pień bez liści: sam wraca do użycia
                 st32(p1 + 32, be32(t))
@@ -544,6 +603,15 @@ fn alloc_page() -> i64 {
     n = wr.page_count() + 1
     if wr.grow(n) != 0 { return -1 }
     _npg = n
+    // wr.grow zapisał nową liczbę stron WPROST do pliku, ale ten bufor może
+    // trzymać starszą kopię strony 1 (np. po free_page, które ją oznaczyło jako
+    // brudną). Bez zsynchronizowania nagłówka flush nadpisywał page_count starą
+    // wartością i drzewo wskazywało stronę poza końcem pliku.
+    p1b = hdr1()
+    if p1b > 0 {
+        st32(p1b + 28, n)
+        mark_dirty(1)
+    }
     return n
 }
 
@@ -709,7 +777,8 @@ fn idx_key_of(cell: i64) -> i64 {
     b2 = b1 + ser_len(st1)
     _kn = 0
     _kr = 0
-    if st1 == 0 { _kn = 0 } else { _kn = read_int_be(b1, ser_len(st1), st1) }
+    _knull = 0
+    if st1 == 0 { _kn = 0; _knull = 1 } else { _kn = read_int_be(b1, ser_len(st1), st1) }
     if st2 == 0 { _kr = 0 } else { _kr = read_int_be(b2, ser_len(st2), st2) }
     return 0
 }
@@ -730,13 +799,46 @@ fn read_int_be(p: i64, n: i64, st: i64) -> i64 {
 }
 
 // porównanie kluczy: -1 / 0 / 1 (n, potem rowid)
+// Klucz bieżącego wyszukiwania w globalach: bisekcja w węźle robi ~8 porównań,
+// a każde dotąd dekodowało OBA klucze. Teraz szukany klucz dekodujemy raz.
+var _sk_n: i64
+var _sk_r: i64
+var _sk_q: i64
+
+fn idx_setkey(cell: i64) {
+    idx_key_of(cell)
+    _sk_n = _kn
+    _sk_r = _kr
+    _sk_q = _knull
+}
+
+fn idx_cmp_sk(a_cell: i64) -> i64 {
+    idx_key_of(a_cell)
+    if _knull != _sk_q {
+        if _knull == 1 { return -1 }
+        return 1
+    }
+    if _kn < _sk_n { return -1 }
+    if _kn > _sk_n { return 1 }
+    if _kr < _sk_r { return -1 }
+    if _kr > _sk_r { return 1 }
+    return 0
+}
+
 fn idx_cmp(a_cell: i64, b_cell: i64) -> i64 {
     idx_key_of(a_cell)
     an = _kn
     ar = _kr
+    aq = _knull
     idx_key_of(b_cell)
     bn = _kn
     br = _kr
+    bq = _knull
+    // NULL sortuje przed kazda wartoscia (w SQLite serial type 0 ma najnizszy bajt)
+    if aq != bq {
+        if aq == 1 { return -1 }
+        return 1
+    }
     if an < bn { return -1 }
     if an > bn { return 1 }
     if ar < br { return -1 }
@@ -839,7 +941,20 @@ fn raw_cs(p: i64, pg: i64, t: i64) -> i64 {
     return cs
 }
 
+// Strona zapisana przez sqlite3 może mieć listę wolnych bloków (dziury w obszarze
+// treści) i bajty fragmentacji. Wstawianie/usuwanie "w miejscu" przesuwa bajty i
+// gubi te dziury — powstaje niezgodność, którą integrity_check nazywa
+// "free space corruption". Takie strony najpierw przebudowujemy (a_write scala
+// wszystko w jedną wolną przestrzeń), a dopiero potem ruszamy w miejscu.
+fn page_clean(p: i64, pg: i64) -> i64 {
+    h = phoff(pg)
+    if be16(p + h + 1) != 0 { return 0 }
+    if __mem_ld8(p + h + 7) != 0 { return 0 }
+    return 1
+}
+
 fn fits_in_place(p: i64, pg: i64, t: i64, need: i64) -> i64 {
+    if page_clean(p, pg) == 0 { return 0 }
     h = phoff(pg)
     nc = be16(p + h + 3)
     cs = raw_cs(p, pg, t)
@@ -889,13 +1004,14 @@ fn leaf_pos_raw(p: i64, pg: i64, rowid: i64) -> i64 {
 
 // pierwsza komórka liścia indeksu z kluczem > cell (upper bound)
 fn ileaf_pos_raw(p: i64, pg: i64, cell: i64) -> i64 {
+    idx_setkey(cell)
     h = phoff(pg)
     lo = 0
     hi = be16(p + h + 3)
     loop lo < hi {
         mid = (lo + hi) / 2
         cp = p + be16(p + h + 8 + mid * 2)
-        if idx_cmp(cp, cell) > 0 { hi = mid } else { lo = mid + 1 }
+        if idx_cmp_sk(cp) > 0 { hi = mid } else { lo = mid + 1 }
     }
     return lo
 }
@@ -915,26 +1031,28 @@ fn tnode_child_raw(p: i64, pg: i64, rowid: i64) -> i64 {
 
 // pierwsza komórka węzła indeksu z kluczem >= cell
 fn inode_child_raw(p: i64, pg: i64, cell: i64) -> i64 {
+    idx_setkey(cell)
     h = phoff(pg)
     lo = 0
     hi = be16(p + h + 3)
     loop lo < hi {
         mid = (lo + hi) / 2
         cp = p + be16(p + h + 12 + mid * 2)
-        if idx_cmp(cp + 4, cell) < 0 { lo = mid + 1 } else { hi = mid }
+        if idx_cmp_sk(cp + 4) < 0 { lo = mid + 1 } else { hi = mid }
     }
     return lo
 }
 
 // pozycja klucza w liściu indeksu (lower bound); -1 sprawdza wołający
 fn idx_leaf_find(p: i64, pg: i64, cell: i64) -> i64 {
+    idx_setkey(cell)
     h = phoff(pg)
     lo = 0
     hi = be16(p + h + 3)
     loop lo < hi {
         mid = (lo + hi) / 2
         cp = p + be16(p + h + 8 + mid * 2)
-        c = idx_cmp(cp, cell)
+        c = idx_cmp_sk(cp)
         if c == 0 { return mid }
         if c < 0 { lo = mid + 1 } else { hi = mid }
     }
@@ -946,6 +1064,106 @@ fn child_raw(p: i64, pg: i64, ci: i64) -> i64 {
     nc = be16(p + h + 3)
     if ci < nc { return be32(p + be16(p + h + 12 + ci * 2)) }
     return be32(p + h + 8)
+}
+
+// ================= 5.6: rozlewanie liścia indeksu do prawego sąsiada =================
+// W drzewie INDEKSU klucze siedzą także w węzłach: komórka węzła jest pełnoprawnym
+// wpisem indeksu (większym od wszystkich kluczy dziecka po lewej, mniejszym od
+// wszystkich kluczy dziecka po prawej). Dlatego rozlanie liścia to obrót przez ten
+// separator: wyciągamy separator do liścia, dokładamy nowy wpis, a następnie
+// promujemy inny wpis z powrotem do rodzica.
+//
+// Wszystko budowane jest od zera budowniczymi A/B (kanoniczny, posortowany układ);
+// żadnych przesunięć bajtów w miejscu, na których przewracały się wcześniejsze próby.
+// Zwraca 1 = zapisane, 0 = nie da się (wtedy nic nie zostało zmienione).
+fn spill_idx_right(pg: i64, cell: i64, clen: i64, pos: i64) -> i64 {
+    if _ipar == 0 { return 0 }
+    par = _ipar
+    ci = _ici
+    pp = pgptr(par)
+    if pp < 0 { return 0 }
+    hp = phoff(par)
+    pnc = be16(pp + hp + 3)
+    if ci >= pnc { return 0 }
+    rt = child_raw(pp, par, ci + 1)
+    if rt == 0 or rt == par or rt == pg { return 0 }
+    rp = pgptr(rt)
+    if rp < 0 { return 0 }
+    hr = phoff(rt)
+    if __mem_ld8(rp + hr) != 10 { return 0 }
+    // separator: komórka `ci` rodzica bez 4-bajtowego wskaźnika dziecka.
+    // Uwaga: w drzewie INDEKSU komórka węzła to [4 B dziecko][varint len][payload],
+    // więc liczyć trzeba cell_len z typem strony (2), nie 5 (to węzeł TABELI,
+    // [4 B dziecko][varint klucz] — o kilka bajtów za krótko).
+    pt = __mem_ld8(pp + hp)
+    cpo = be16(pp + hp + 12 + ci * 2)
+    sep = pp + cpo + 4
+    slen = cell_len(pp + cpo, pt) - 4
+    if slen <= 0 { return 0 }
+    // A = wpisy lewego liścia + nowy wpis + separator, w kolejności kluczy
+    if a_load(pg) != 0 { return 0 }
+    if a_ins(pos, cell, clen) != 0 { return 0 }
+    // separator jest większy od WSZYSTKICH kluczy lewego liścia, więc trafia na
+    // koniec jego wpisów (nowy wpis może wylądować gdziekolwiek w środku)
+    if a_add(sep, slen) != 0 { return 0 }
+    // wpisy prawego sąsiada
+    ncr = be16(rp + hr + 3)
+    if ncr < 1 { return 0 }
+    i = 0
+    loop i < ncr {
+        o = be16(rp + hr + 8 + i * 2)
+        L = cell_len(rp + o, 10)
+        if L <= 0 { return 0 }
+        if a_add(rp + o, L) != 0 { return 0 }
+        i = i + 1
+    }
+    n = _an
+    if n < 5 { return 0 }
+    atot = a_sum(n)
+    if hbar(10) * 2 + 2 * (n - 1) + atot > 2 * _psz - 8 { return 0 }
+    // punkt obrotu: wpis `k` wędruje do rodzica
+    k = n / 2
+    loop k > 1 and hbar(10) + 2 * k + a_sum(k) > _psz {
+        k = k - 1
+    }
+    loop k < n - 3 and hbar(10) + 2 * (n - k - 1) + (atot - a_sum(k + 1)) > _psz {
+        k = k + 1
+    }
+    if hbar(10) + 2 * k + a_sum(k) > _psz { return 0 }
+    if hbar(10) + 2 * (n - k - 1) + (atot - a_sum(k + 1)) > _psz { return 0 }
+    b_reset(10, 0)
+    j = k + 1
+    loop j < n {
+        if b_add_from_a(j) != 0 { return 0 }
+        j = j + 1
+    }
+    if b_fits() == 0 { return 0 }
+    lcl = _al[k]
+    if lcl > 4088 { return 0 }
+    lc = a_ptr(k)
+    nkb = sys.slice_ptr(_nk[0..4096])
+    cpy(nkb, pp + cpo, 4)
+    cpy(nkb + 4, lc, lcl)
+    nkl = 4 + lcl
+    // czy rodzic zmieści się po podmianie komórki `ci`
+    ptot = hbar(pt) + 2 * pnc + phoff(par) + nkl
+    j = 0
+    loop j < pnc {
+        if j != ci {
+            ptot = ptot + cell_len(pp + be16(pp + hp + 12 + j * 2), pt)
+        }
+        j = j + 1
+    }
+    if ptot > _psz { return 0 }
+    // zapis: lewy liść (A obcięte do k), prawy sąsiad (B), przebudowany rodzic
+    _an = k
+    if a_write(pg) != 0 { return 0 }
+    if b_write(rt) != 0 { return 0 }
+    if a_load(par) != 0 { return 0 }
+    a_del(ci)
+    if a_ins(ci, nkb, nkl) != 0 { return 0 }
+    if a_write(par) != 0 { return 0 }
+    return 1
 }
 
 // ================= wstawianie =================
@@ -976,6 +1194,10 @@ fn ins_rec(pg: i64, cell: i64, clen: i64, key: i64, is_table: i64, is_root: i64)
         }
         // ścieżka szybka: jest miejsce, wstawiamy bez ruszania reszty strony
         if fits_in_place(p, pg, t, clen + 2) == 1 { return insert_in_place(pg, pos, cell, clen) }
+        // brak miejsca: najpierw próba rozlania do prawego sąsiada (bez nowej strony)
+        if t == 10 {
+            if spill_idx_right(pg, cell, clen, pos) == 1 { return 0 }
+        }
         // brak miejsca: przebudowa i ewentualny podział
         if a_load(pg) != 0 { return -100 }
         a_ins(pos, cell, clen)
@@ -994,7 +1216,13 @@ fn ins_rec(pg: i64, cell: i64, clen: i64, key: i64, is_table: i64, is_root: i64)
     ci = 0
     if t == 5 { ci = tnode_child_raw(p, pg, key) } else { ci = inode_child_raw(p, pg, cell) }
     ch = child_raw(p, pg, ci)
+    op = _ipar
+    oc = _ici
+    _ipar = pg
+    _ici = ci
     rc = ins_rec(ch, cell, clen, key, is_table, 0)
+    _ipar = op
+    _ici = oc
     if rc == 0 { return 0 }
     if rc < 0 { return rc }
     if a_load(pg) != 0 { return -102 }
@@ -1011,6 +1239,8 @@ fn ins_rec(pg: i64, cell: i64, clen: i64, key: i64, is_table: i64, is_root: i64)
 }
 
 fn insert_at(root: i64, cell: i64, clen: i64, key: i64, is_table: i64) -> i64 {
+    _ipar = 0
+    _ici = 0
     rc = ins_rec(root, cell, clen, key, is_table, 1)
     if rc == 0 { return 0 }
     if rc == 1 {
@@ -1043,7 +1273,7 @@ fn put_int(p: i64, v: i64, n: i64) -> i64 {
     return n
 }
 
-// Bity IEEE-754 liczone ARYTMETYCZNIE. Przypisanie `_f8[0] = v` do elementu bufora
+// Bity IEEE-754 liczone ARYTMETYCZNIE. Przypisanie `_btf8[0] = v` do elementu bufora
 // jest w STRATA cichym no-opem (patrz docs/BUGS-STRATA.md, BUG #3), więc nie da się
 // reinterpretować pamięci. Arytmetyka jest dokładna: skaluję przez 2^k (dzielenie
 // i mnożenie przez 2 zmienia tylko wykładnik) i biorę 52 bity mantysy.
@@ -1080,11 +1310,16 @@ fn put_f64(p: i64, v: f64) -> i64 {
 
 // komórka liścia tabeli: varint(rozmiar payloadu) varint(rowid) payload
 // payload: cat TEXT, val REAL, n INTEGER (id jest aliasem rowid, nie ma go w rekordzie)
-fn build_row_cell(rowid: i64, cat: []u8, val: f64, n: i64) -> i64 {
+// cat_null / val_null: wartość NULL zapisujemy jako serial type 0 i ZERO bajtów
+// treści — dokładnie tak, jak robi to SQLite (serial 0 = NULL).
+fn build_row_cell(rowid: i64, cat: []u8, cat_null: i64, val: f64, val_null: i64, n: i64, n_null: i64) -> i64 {
     pay = sys.slice_ptr(_payload[0..65536])
     st_cat = 13 + 2 * cat.len
+    if cat_null == 1 { st_cat = 0 }
     st_val = 7
+    if val_null == 1 { st_val = 0 }
     st_n = ser_int(n)
+    if n_null == 1 { st_n = 0 }
     // Kolumna INTEGER PRIMARY KEY nie ma własnych bajtów w rekordzie — SQLite
     // zapisuje w jej miejscu serial type 0 (NULL), a wartość trzyma w kluczu.
     hsize = 1 + 4
@@ -1100,10 +1335,12 @@ fn build_row_cell(rowid: i64, cat: []u8, val: f64, n: i64) -> i64 {
         i = i + 1
     }
     off = body + cat.len
-    put_f64(off, val)
-    off = off + 8
+    if st_val != 0 { put_f64(off, val) }
+    if st_val != 0 { off = off + 8 }
     put_int(off, n, ser_len(st_n))
-    plen = hsize + cat.len + 8 + ser_len(st_n)
+    plen = hsize + cat.len
+    if st_val != 0 { plen = plen + 8 }
+    plen = plen + ser_len(st_n)
 
     c = sys.slice_ptr(_cell[0..65536])
     a = vw(c, plen)
@@ -1117,9 +1354,10 @@ fn build_row_cell(rowid: i64, cat: []u8, val: f64, n: i64) -> i64 {
 }
 
 // komórka liścia indeksu: varint(rozmiar payloadu) payload; payload: (n, rowid)
-fn build_idx_cell(n: i64, rowid: i64) -> i64 {
+fn build_idx_cell(n: i64, rowid: i64, n_null: i64) -> i64 {
     pay = sys.slice_ptr(_payload[0..65536])
     st_n = ser_int(n)
+    if n_null == 1 { st_n = 0 }
     st_r = ser_int(rowid)
     hsize = 1 + 2
     __mem_st8(pay, hsize)
@@ -1189,6 +1427,168 @@ pub fn schema_root(name: []u8) -> i64 {
     return -1
 }
 
+
+// ================= jawne odmowy: kontrola schematu przy otwarciu do zapisu =================
+// Nasz zapis jest wyspecjalizowany pod JEDEN kształt bazy: tabela `t` (rowid, cat,
+// val, n) i JEDEN indeks `idx_n(n)`. Wszystko, czego nie utrzymamy, musi być
+// odrzucone **przed** pierwszym zapisem — inaczej dopisujemy wiersze, a sqlite3
+// widzi bazę, w której np. indeks UNIQUE nie zna nowych wierszy (cicha rozjazdka).
+// Kody: -1 WAL, -2 WITHOUT ROWID, -3 dodatkowy indeks, -4 trigger, -5 CHECK,
+//       -6 FOREIGN KEY/REFERENCES, -7 COLLATE, -8 AUTOINCREMENT, -9 UNIQUE,
+//       -10 indeks wielokolumnowy.
+
+// UWAGA: typy serial to VARINTY, nie bajty. Rekord z tekstem >= 51 znaków ma typ
+// 129..255 zapisany na dwóch bajtach ([0x81 0x27] = 167), a czytanie jednego bajtu
+// dawało 129 i długość 58 zamiast 77 — tekst ucinał się w połowie i kontrola
+// schematu przepuszczała UNIQUE/CHECK.
+fn rec_col_ser(pay: i64, col: i64) -> i64 {
+    q = pay + vlen(pay)
+    i = 0
+    loop i < col {
+        q = q + vlen(q)
+        i = i + 1
+    }
+    return rdv(q)
+}
+
+fn rec_col_off(pay: i64, col: i64) -> i64 {
+    hs = rdv(pay)
+    q = pay + vlen(pay)
+    off = pay + hs
+    i = 0
+    loop i < col {
+        off = off + ser_len(rdv(q))
+        q = q + vlen(q)
+        i = i + 1
+    }
+    return off
+}
+
+// długość kolumny, o ile jest tekstem (serial type >= 13); -1 gdy nie
+fn rec_col_txt_len(pay: i64, col: i64) -> i64 {
+    st = rec_col_ser(pay, col)
+    if st < 13 { return -1 }
+    return ser_len(st)
+}
+
+fn rec_txt_eq(pay: i64, col: i64, lit: []u8) -> i64 {
+    L = rec_col_txt_len(pay, col)
+    if L != lit.len { return 0 }
+    off = rec_col_off(pay, col)
+    i = 0
+    loop i < L {
+        if __mem_ld8(off + i) != __mem_ld8(sys.slice_ptr(lit) + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn up_b(c: i64) -> i64 {
+    if c >= 97 and c <= 122 { return c - 32 }
+    return c
+}
+
+fn is_wordb(c: i64) -> i64 {
+    c = up_b(c)
+    if c >= 65 and c <= 90 { return 1 }
+    if c >= 48 and c <= 57 { return 1 }
+    if c == 95 { return 1 }
+    return 0
+}
+
+// czy w tekście [p, p+len) jest słowo `w` (bez rozróżniania wielkości liter,
+// z granicami słowa — żeby "CHECK" nie łapało się w nazwie kolumny "checked")
+fn has_word(p: i64, len: i64, w: []u8) -> i64 {
+    n = w.len
+    if n <= 0 { return 0 }
+    i = 0
+    loop i + n <= len {
+        hit = 1
+        j = 0
+        loop j < n {
+            if up_b(__mem_ld8(p + i + j)) != __mem_ld8(sys.slice_ptr(w) + j) { hit = 0 }
+            j = j + 1
+        }
+        if hit == 1 {
+            ok = 1
+            if i > 0 { if is_wordb(__mem_ld8(p + i - 1)) == 1 { ok = 0 } }
+            if i + n < len { if is_wordb(__mem_ld8(p + i + n)) == 1 { ok = 0 } }
+            if ok == 1 { return 1 }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+pub fn guard_schema() -> i64 {
+    p = wr.base()
+    if p <= 0 { return 0 }
+    // tryb WAL: bajty 18/19 nagłówka = 2 (write/read version)
+    if __mem_ld8(p + 18) == 2 or __mem_ld8(p + 19) == 2 { return -1 }
+    t_sql = 0
+    t_len = 0
+    i_sql = 0
+    i_len = 0
+    extra_idx = 0
+    trg = 0
+    nc = be16(p + 100 + 3)
+    k = 0
+    loop k < nc {
+        o = p + be16(p + 100 + 8 + k * 2)
+        a = vlen(o)
+        pay = o + a + vlen(o + a)
+        // kolumna 2 = tbl_name: pod tą samą tabelą siedzą też indeksy i triggery
+        if rec_txt_eq(pay, 2, "t") == 1 {
+            if rec_txt_eq(pay, 0, "table") == 1 {
+                t_sql = rec_col_off(pay, 4)
+                t_len = rec_col_txt_len(pay, 4)
+                if t_len < 0 { t_len = 0 }
+            }
+            if rec_txt_eq(pay, 0, "index") == 1 {
+                if rec_txt_eq(pay, 1, "idx_n") == 1 {
+                    i_sql = rec_col_off(pay, 4)
+                    i_len = rec_col_txt_len(pay, 4)
+                    if i_len < 0 { i_len = 0 }
+                } else {
+                    extra_idx = 1
+                }
+            }
+            if rec_txt_eq(pay, 0, "trigger") == 1 { trg = 1 }
+        }
+        k = k + 1
+    }
+    if t_len > 0 {
+        if has_word(t_sql, t_len, "WITHOUT") == 1 { return -2 }
+        if has_word(t_sql, t_len, "CHECK") == 1 { return -5 }
+        if has_word(t_sql, t_len, "FOREIGN") == 1 { return -6 }
+        if has_word(t_sql, t_len, "REFERENCES") == 1 { return -6 }
+        if has_word(t_sql, t_len, "COLLATE") == 1 { return -7 }
+        if has_word(t_sql, t_len, "AUTOINCREMENT") == 1 { return -8 }
+        if has_word(t_sql, t_len, "UNIQUE") == 1 { return -9 }
+    }
+    if extra_idx == 1 { return -3 }
+    if trg == 1 { return -4 }
+    if i_len > 0 {
+        // przecinek na głębokości 1 w liście kolumn = indeks wielokolumnowy
+        depth = 0
+        commas = 0
+        started = 0
+        j = 0
+        loop j < i_len {
+            c = __mem_ld8(i_sql + j)
+            if c == 40 {
+                depth = depth + 1
+                started = 1
+            }
+            if c == 41 { depth = depth - 1 }
+            if started == 1 and depth == 1 and c == 44 { commas = commas + 1 }
+            j = j + 1
+        }
+        if commas > 0 { return -10 }
+    }
+    return 0
+}
+
 pub fn init() -> i64 {
     _psz = wr.page_size()
     _npg = wr.page_count()
@@ -1208,15 +1608,71 @@ pub fn release() -> i64 {
 
 // wstaw wiersz do tabeli (root_t) i wpis do indeksu (root_i)
 pub fn insert_row(root_t: i64, root_i: i64, rowid: i64, cat: []u8, val: f64, n: i64) -> i64 {
-    clen = build_row_cell(rowid, cat, val, n)
+    clen = build_row_cell(rowid, cat, 0, val, 0, n, 0)
     if clen <= 0 { return -1 }
     c = sys.slice_ptr(_cell[0..65536])
     rc = insert_at(root_t, c, clen, rowid, 1)
     if rc != 0 { return -10 + rc }
-    clen2 = build_idx_cell(n, rowid)
+    clen2 = build_idx_cell(n, rowid, 0)
     if clen2 <= 0 { return -2 }
     rc = insert_at(root_i, c, clen2, 0, 0)
     if rc != 0 { return -20 + rc }
+    return 0
+}
+
+// to samo, ale z możliwością zapisania NULL w kolumnach `cat`, `val` i `n`
+// (etap 5.4: INSERT/UPDATE z SQL-a musi umieć NULL, bo sqlite3 go zapisuje;
+//  kolumna `n` może być NULL nawet mimo indeksu — wpis w indeksie ma wtedy
+//  serial type 0 i sortuje przed wszystkimi wartościami)
+pub fn insert_row_ex(root_t: i64, root_i: i64, rowid: i64, cat: []u8, cat_null: i64, val: f64, val_null: i64, n: i64, n_null: i64) -> i64 {
+    clen = build_row_cell(rowid, cat, cat_null, val, val_null, n, n_null)
+    if clen <= 0 { return -1 }
+    c = sys.slice_ptr(_cell[0..65536])
+    rc = insert_at(root_t, c, clen, rowid, 1)
+    if rc != 0 { return -10 + rc }
+    clen2 = build_idx_cell(n, rowid, n_null)
+    if clen2 <= 0 { return -2 }
+    rc = insert_at(root_i, c, clen2, 0, 0)
+    if rc != 0 { return -20 + rc }
+    return 0
+}
+
+// największy rowid w tabeli: zejście po skrajnie prawym dziecku aż do liścia
+pub fn max_rowid(root: i64) -> i64 {
+    pg = root
+    loop 1 == 1 {
+        p = pgptr(pg)
+        if p < 0 { return -1 }
+        h = phoff(pg)
+        t = __mem_ld8(p + h)
+        nc = be16(p + h + 3)
+        if t == 13 {                                  // liść tabeli
+            if nc == 0 { return -1 }
+            cp = p + be16(p + h + 8 + (nc - 1) * 2)
+            a = vlen(cp)
+            return rdv(cp + a)
+        }
+        if t != 5 { return -1 }                        // nie jesteśmy w drzewie tabeli
+        if nc == 0 { return -1 }
+        pg = be32(p + h + 8)                           // skrajnie prawe dziecko
+    }
+}
+
+// wyrzucenie bufora stron (po ROLLBACK zawartość pliku wraca ze dziennika,
+// więc wszystko, co mamy w pamięci, jest nieaktualne)
+pub fn reset_cache() -> i64 {
+    i = 0
+    loop i < 16384 {
+        _ht[i] = 0
+        _hv[i] = 0
+        i = i + 1
+    }
+    i = 0
+    loop i < _cn {
+        _cdirty[i] = 0
+        i = i + 1
+    }
+    _cn = 0
     return 0
 }
 
@@ -1300,6 +1756,7 @@ fn delete_in_place(pg: i64, pos: i64) -> i64 {
     hb = hbar(t)
     nc = be16(p + h + 3)
     if pos < 0 or pos >= nc { return -2 }
+    if page_clean(p, pg) == 0 { return 1 }        // wołający zrobi a_load + a_del + a_write
     cs = raw_cs(p, pg, t)
     a = be16(p + h + hb + pos * 2)
     L = cell_len(p + a, t)
@@ -1338,45 +1795,147 @@ fn delete_in_place(pg: i64, pos: i64) -> i64 {
 }
 
 // usuwa komórkę z liścia tabeli; zwraca 0, 1 = strona pusta (odcięta), <0 = błąd
-fn del_leaf_cell(leaf: i64, pos: i64) -> i64 {
+fn del_leaf_cell(root: i64, leaf: i64, pos: i64) -> i64 {
     p = pgptr(leaf)
     if p < 0 { return -1 }
     h = phoff(leaf)
     nc = be16(p + h + 3)
     if pos < 0 or pos >= nc { return -2 }
     if nc > 1 {
-        return delete_in_place(leaf, pos)
+        r = delete_in_place(leaf, pos)
+        if r == 1 {
+            if a_load(leaf) != 0 { return -1 }
+            a_del(pos)
+            return a_write(leaf)
+        }
+        return r
     }
-    // ostatnia komórka: strona bez komórek wraca do freelisty
+    // ostatnia komórka: strona bez komórek wraca do freelisty,
+    // chyba że to KORZEŃ — wtedy zostaje jako pusty liść (numer strony
+    // korzenia trzyma schemat, nie wolno go zwolnić)
     if a_load(leaf) != 0 { return -1 }
     a_del(pos)
     a_write(leaf)
+    if leaf == root { return 0 }
     free_page(leaf)
     return 1
 }
 
 // odczep od rodzica stronę, która została pusta (idąc ścieżką w górę)
-fn unlink_empty(empty_pg: i64) -> i64 {
+// Odlinkowanie pustej strony: usuwamy z rodzica komórkę (dziecko, klucz).
+// W naszym drzewie klucz węzła NIE jest kopią klucza z liścia — to prawdziwy
+// wpis przeniesiony przy podziale. Dlatego sam klucz trzeba wstawić z powrotem
+// do liścia; bez tego ginie wpis indeksu (objaw: „row N missing from index").
+fn unlink_empty(root: i64, empty_pg: i64) -> i64 {
     cur = empty_pg
     lvl = _pd - 1
+    _kstn = 0
+    _freed = 0
+    _tbl = 1
+    rep = 0
+    // Krok 1: idziemy w górę i odlinkowujemy kolejne komórki (dziecko, klucz).
+    // Klucze odkładamy na bok — NIE wstawiamy ich tutaj, bo insert_at zmieniłby
+    // drzewo pod nogami (ścieżka _pp/_pc przestałaby pasować do wyższych pięter).
     loop lvl >= 0 {
         parent = _pp[lvl]
         ci = _pc[lvl]
         if a_load(parent) != 0 { return -1 }
+        is_idx = i64(_at == 2)
+        if is_idx == 1 { _tbl = 0 }
+        _klen = 0
+        if rep > 0 {
+            // Węzeł wyżej został opróżniony — jego JEDYNE pozostałe dziecko
+            // (`rep`) wchodzi w miejsce odlinkowanego. Wcześniej ta gałąź
+            // zostawała osierocona, a drzewo wciąż wskazywało zwolnioną stronę
+            // (objaw: DELETE na >65 tys. wierszy kończył się
+            // „bt.delete_row = -1" i utratą danych).
+            // UWAGA: komórka `ci` ZOSTAJE (podmieniamy tylko wskaźnik dziecka),
+            // więc jej klucza NIE odkładamy do ponownego wstawienia — inaczej
+            // w indeksie zostawał duplikat wpisu.
+            if ci < _an { st32(a_ptr(ci), rep) } else { _arm = rep }
+            rep = 0
+            if a_write(parent) != 0 { return -3 }
+            break
+        }
         if ci < _an {
+            if is_idx == 1 {
+                if _kstn >= 6 { return -6 }
+                _klen = a_pay_copy(ci, sys.slice_ptr(_kstk[0..24576]) + _kstn * 4096)
+                if _klen < 0 { return -5 }
+            }
             a_del(ci)
         } else {
             if _an == 0 { return -2 }
             _arm = be32(a_ptr(_an - 1))
+            if is_idx == 1 {
+                if _kstn >= 6 { return -6 }
+                _klen = a_pay_copy(_an - 1, sys.slice_ptr(_kstk[0..24576]) + _kstn * 4096)
+                if _klen < 0 { return -5 }
+            }
             a_del(_an - 1)
         }
         if a_write(parent) != 0 { return -3 }
-        if _an > 0 { return 0 }
+        if _klen > 0 {
+            _kstl[_kstn] = _klen
+            _kstn = _kstn + 1
+        }
+        if _an > 0 { break }
+        if lvl == 0 {
+            // Korzeń opustoszał: jedyne dziecko przejmuje jego stronę.
+            // Numer strony korzenia muszą zostać (trzyma go schemat w stronie 1),
+            // więc kopiujemy treść dziecka do korzenia, a dziecko zwalniamy.
+            rp = pgptr(parent)
+            ap = pgptr(_arm)
+            if rp < 0 or ap < 0 { return -1 }
+            cpy(rp, ap, _psz)
+            mark_dirty(parent)
+            free_page(_arm)
+            _freed = 1
+            break
+        }
+        rep = _arm
         free_page(parent)
+        _freed = 1
         cur = parent
         lvl = lvl - 1
     }
-    return 0       // korzeń: może zostać pusty
+    // Krok 1b (5.5): w drzewie TABELI klucz węzła = największy rowid poddrzewa.
+    // Gdy węzeł straci skrajnie prawą komórkę, klucz maleje, a dziadek trzyma
+    // starą wartość — wyszukiwanie wysokich rowidów schodziło w zły liść.
+    if _tbl == 1 and _freed == 0 and rep == 0 and lvl > 0 {
+        ch2 = parent
+        l2 = lvl - 1
+        loop l2 >= 0 {
+            gp = _pp[l2]
+            gci = _pc[l2]
+            nk = max_key_t(ch2)
+            if nk < 0 { return -1 }
+            if a_load(gp) != 0 { return -1 }
+            if gci < _an {
+                cp = a_ptr(gci)
+                if rdv(cp + 4) != nk {
+                    c = sys.slice_ptr(_cell[0..65536])
+                    st32(c, be32(cp))
+                    n = vw(c + 4, nk)
+                    a_del(gci)
+                    a_ins(gci, c, 4 + n)
+                    if a_write(gp) != 0 { return -2 }
+                }
+            }
+            ch2 = gp
+            l2 = l2 - 1
+        }
+    }
+    // Krok 2: klucze odlinkowanych komórek wracają do liści jako zwykłe wpisy.
+    // Bez tego giną wpisy indeksu (objaw: „row N missing from index").
+    k = 0
+    loop k < _kstn {
+        kc = sys.slice_ptr(_key2[0..4096])
+        cpy(kc, sys.slice_ptr(_kstk[0..24576]) + k * 4096, _kstl[k])
+        if insert_at(root, kc, _kstl[k], 0, 0) != 0 { return -4 }
+        k = k + 1
+    }
+    return 0
 }
 
 // po usunięciu klucza napraw separatory na ścieżce (klucz = max poddrzewa)
@@ -1424,10 +1983,10 @@ fn del_table(root: i64, rowid: i64) -> i64 {
     // strony (tylko on jest kluczem w rodzicu). To 20x różnica w czasie DELETE.
     was_max = 0
     if pos == nc - 1 { was_max = 1 }
-    rc = del_leaf_cell(leaf, pos)
+    rc = del_leaf_cell(root, leaf, pos)
     if rc < 0 { return rc }
     if rc == 1 {
-        return unlink_empty(leaf)
+        return unlink_empty(root, leaf)
     }
     if was_max == 0 { return 0 }
     return fix_path_t(leaf)
@@ -1455,18 +2014,54 @@ fn idx_leaf_pos(leaf: i64, cell: i64) -> i64 {
 }
 
 // usuwa komórkę z liścia indeksu; 1 = strona pusta (odcięta)
-fn del_leaf_idx(leaf: i64, pos: i64) -> i64 {
+// strona-liść, do której prowadzi wyszukiwanie klucza (n, rowid)
+
+// czy liść `pg` zawiera klucz (n, rowid)
+
+// największy klucz poddrzewa `pg` (prawy skrajny liść)
+fn rightmost_payload(pg: i64, dst: i64) -> i64 {
+    cur = pg
+    loop cur > 0 {
+        p = pgptr(cur)
+        if p < 0 { return -1 }
+        h = phoff(cur)
+        t = __mem_ld8(p + h)
+        if t == 10 {
+            nc = be16(p + h + 3)
+            if nc == 0 { return -1 }
+            cp = p + be16(p + h + 8 + (nc - 1) * 2)
+            return idx_copy_payload(cp, dst)
+        }
+        if t == 2 {
+            cur = be32(p + h + 8)
+        } else {
+            return -1
+        }
+    }
+    return -1
+}
+
+
+
+fn del_leaf_idx(root: i64, leaf: i64, pos: i64) -> i64 {
     p = pgptr(leaf)
     if p < 0 { return -1 }
     h = phoff(leaf)
     nc = be16(p + h + 3)
     if pos < 0 or pos >= nc { return -2 }
     if nc > 1 {
-        return delete_in_place(leaf, pos)
+        r = delete_in_place(leaf, pos)
+        if r == 1 {
+            if a_load(leaf) != 0 { return -1 }
+            a_del(pos)
+            return a_write(leaf)
+        }
+        return r
     }
     if a_load(leaf) != 0 { return -1 }
     a_del(pos)
     a_write(leaf)
+    if leaf == root { return 0 }
     free_page(leaf)
     return 1
 }
@@ -1496,16 +2091,16 @@ fn leftmost_payload(pg: i64, dst: i64) -> i64 {
 }
 
 // usuń klucz (n, rowid) z indeksu; 0 = usunięty, <0 = nie znaleziono/błąd
-fn del_index(root: i64, n: i64, rowid: i64) -> i64 {
-    clen = build_idx_cell(n, rowid)
+fn del_index(root: i64, n: i64, rowid: i64, n_null: i64) -> i64 {
+    clen = build_idx_cell(n, rowid, n_null)
     c = sys.slice_ptr(_cell[0..65536])
     leaf = find_leaf_i(root, c)
     if leaf < 0 { return -1 }
     pos = idx_leaf_pos(leaf, c)
     if pos >= 0 {
-        rc = del_leaf_idx(leaf, pos)
+        rc = del_leaf_idx(root, leaf, pos)
         if rc < 0 { return rc }
-        if rc == 1 { return unlink_empty(leaf) }
+        if rc == 1 { return unlink_empty(root, leaf) }
         return 0
     }
     // nie ma w liściu — może być kluczem promowanym w węźle na ścieżce
@@ -1521,7 +2116,9 @@ fn del_index(root: i64, n: i64, rowid: i64) -> i64 {
         loop j < nc {
             cp = p + be16(p + h + 12 + j * 2)
             if idx_cmp(cp + 4, c) == 0 {
-                return del_promoted(parent, j, clen)
+                kc = sys.slice_ptr(_pkey[0..4096])
+                cpy(kc, c, clen)
+                return del_promoted(root, parent, kc, clen)
             }
             j = j + 1
         }
@@ -1530,58 +2127,289 @@ fn del_index(root: i64, n: i64, rowid: i64) -> i64 {
     return -3
 }
 
-// klucz promowany: następca z prawego poddrzewa zastępuje go w węźle
-fn del_promoted(parent: i64, ci: i64, clen: i64) -> i64 {
+// Pozycja komórki o zadanym kluczu w stronie węzła indeksu (-1 = brak).
+// Ustalamy ją PO KLUCZU, bo w trakcie podmiany zawartość strony może się zmienić.
+// Diagnostyka: pełny obchód drzewa indeksu. 0 = ok, inaczej kod błędu;
+// _ck_bad opisuje miejsce (rodzic, komórka, dziecko).
+var _ck_bad: i64
+var _ck_p: i64
+var _ck_i: i64
+var _ck_c: i64
+var _ck_what: i64
+
+var _ck_stk: [8192]i64
+pub fn ck_what() -> i64 = _ck_what
+pub fn ck_p() -> i64 = _ck_p
+pub fn ck_i() -> i64 = _ck_i
+pub fn ck_c() -> i64 = _ck_c
+
+pub fn check_tree(root: i64) -> i64 {
+    _ck_bad = 0
+    _ck_what = 0
+    npg = wr.page_count()
+    sp = 0
+    _ck_stk[0] = root
+    sp = 1
+    leaves = 0
+    seen = 0
+    loop sp > 0 {
+        sp = sp - 1
+        pg = _ck_stk[sp]
+        seen = seen + 1
+        if seen > 400000 { _ck_what = 99; return -99 }
+        if pg < 2 or pg > npg { _ck_what = 1; _ck_p = 0; _ck_c = pg; return -1 }
+        p = pgptr(pg)
+        if p < 0 { _ck_what = 2; return -2 }
+        h = phoff(pg)
+        t = __mem_ld8(p + h)
+        nc = be16(p + h + 3)
+        if t == 10 {
+            leaves = leaves + 1
+            if nc == 0 { _ck_what = 3; _ck_p = pg; return -3 }
+        } else {
+            if t != 2 { _ck_what = 4; _ck_p = pg; _ck_c = t; return -4 }
+            if nc == 0 { _ck_what = 5; _ck_p = pg; return -5 }
+            i = 0
+            loop i <= nc {
+                ch = be32(p + h + 8)
+                if i < nc { ch = be32(p + be16(p + h + 12 + i * 2)) }
+                if ch < 2 or ch > npg {
+                    _ck_what = 6; _ck_p = pg; _ck_i = i; _ck_c = ch
+                    return -6
+                }
+                if sp >= 8000 { _ck_what = 98; return -98 }
+                _ck_stk[sp] = ch
+                sp = sp + 1
+                i = i + 1
+            }
+        }
+    }
+    _ck_p = leaves
+    return 0
+}
+
+// czy klucz (n,rowid) istnieje w indeksie: 0 = nie, 1 = tak
+pub fn exists_key(root: i64, n: i64, rowid: i64, n_null: i64) -> i64 {
+    buf _xk[4096]
+    xc = sys.slice_ptr(_xk[0..4096])
+    L = build_idx_cell(n, rowid, n_null)
+    cpy(xc, sys.slice_ptr(_cell[0..65536]), L)
+    leaf = find_leaf_i(root, xc)
+    if leaf < 0 { return -1 }
+    if idx_leaf_pos(leaf, xc) >= 0 { return 1 }
+    lvl = _pd - 1
+    loop lvl >= 0 {
+        parent = _pp[lvl]
+        p = pgptr(parent)
+        if p < 0 { return -1 }
+        h = phoff(parent)
+        nc = be16(p + h + 3)
+        j = 0
+        loop j < nc {
+            cp = p + be16(p + h + 12 + j * 2)
+            if idx_cmp(cp + 4, xc) == 0 { return 1 }
+            j = j + 1
+        }
+        lvl = lvl - 1
+    }
+    return 0
+}
+
+pub fn leaf_of_row(root: i64, rowid: i64) -> i64 = find_leaf_t(root, rowid)
+pub fn page_dirty(pg: i64) -> i64 {
+    s = slot_of(pg)
+    if s < 0 { return -1 }
+    return _cdirty[s]
+}
+
+
+
+
+fn node_cell_pos(parent: i64, key: i64) -> i64 {
     if a_load(parent) != 0 { return -1 }
-    child = _arm
-    if ci + 1 < _an { child = be32(a_ptr(ci + 1)) }
-    succ = sys.slice_ptr(_div[0..65536])
+    i = 0
+    loop i < _an {
+        if idx_cmp(a_ptr(i) + 4, key) == 0 { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// Usunięcie klucza promowanego (klucz węzła indeksu nie ma kopii w liściu).
+// Komórka węzła to (wskaźnik LEWEGO dziecka, klucz), więc podmieniamy SAM KLUCZ:
+// na następnik (najmniejszy klucz poddrzewa po prawej) albo — gdyby następnik się
+// nie mieścił na stronie — na poprzednik (największy klucz poddrzewa po lewej).
+// W żadnym wariancie nie usuwamy komórki, bo zniknąłby wskaźnik dziecka i całe
+// poddrzewo zostałoby osierocone (wpisy są, ale nieosiągalne).
+// Pozycja klucza w węźle indeksu czytana WPROST ze strony (bez a_load, czyli bez
+// rozpakowania całej strony do bufora roboczego). -1 = brak klucza w węźle.
+// Węzeł ma ~200 komórek, więc nawet bisekcja po surowych bajtach jest tania.
+fn node_key_raw(parent: i64, key: i64) -> i64 {
+    idx_setkey(key)
+    p = pgptr(parent)
+    if p < 0 { return -1 }
+    h = phoff(parent)
+    if __mem_ld8(p + h) != 2 { return -1 }
+    nc = be16(p + h + 3)
+    lo = 0
+    hi = nc
+    pos = -1
+    loop lo < hi {
+        mid = (lo + hi) / 2
+        c = idx_cmp_sk(p + be16(p + h + 12 + mid * 2) + 4)
+        if c == 0 { pos = mid; lo = hi } else {
+            if c < 0 { lo = mid + 1 } else { hi = mid }
+        }
+    }
+    return pos
+}
+
+fn node_child_raw(parent: i64, ci: i64) -> i64 {
+    p = pgptr(parent)
+    if p < 0 { return -1 }
+    h = phoff(parent)
+    nc = be16(p + h + 3)
+    if ci + 1 < nc { return be32(p + be16(p + h + 12 + (ci + 1) * 2)) }
+    return be32(p + h + 8)
+}
+
+// Pozycja w buforze roboczym (`a_*`) dla klucza: pierwsza komórka >= klucz.
+fn a_pos_key(cell: i64) -> i64 {
+    i = 0
+    loop i < _an {
+        if idx_cmp(a_ptr(i) + 4, cell) >= 0 { return i }
+        i = i + 1
+    }
+    return _an
+}
+
+// Podmiana klucza promowanego na jego następnika BEZ przebudowy strony węzła.
+// Gorąca ścieżka masowych UPDATE: przy skanie po indeksie klucze promowane idą
+// jeden za drugim, więc dotychczasowa przebudowa (a_load + a_write) trafiała 43%
+// wierszy po 195 tys. UPDATE-ów.
+//   1 = podmieniono, 2 = stary klucz usunięty (nowy nie wszedł — wołający kończy
+//   przebudową), 0 = nie ruszaliśmy strony (wołający idzie wolną ścieżką).
+fn node_key_swap(parent: i64, ci: i64, succ: i64, clen: i64) -> i64 {
+    p = pgptr(parent)
+    if p < 0 { return 0 }
+    h = phoff(parent)
+    if __mem_ld8(p + h) != 2 { return 0 }
+    if page_clean(p, parent) == 0 { return 0 }
+    nc = be16(p + h + 3)
+    if ci < 0 or ci >= nc { return 0 }
+    cp = p + be16(p + h + 12 + ci * 2)
+    L = cell_len(cp, 2)
+    free = raw_cs(p, parent, 2) - (h + 12 + 2 * nc)
+    if free + L < clen + 4 { return 0 }        // następnik się nie zmieści: wolna ścieżka
+    c = sys.slice_ptr(_cell[0..65536])
+    st32(c, be32(cp))
+    cpy(c + 4, succ, clen)
+    if delete_in_place(parent, ci) != 0 { return 0 }
+    p = pgptr(parent)
+    np = inode_child_raw(p, parent, succ)
+    if insert_in_place(parent, np, c, clen + 4) != 0 { return 2 }
+    return 1
+}
+
+fn del_promoted(root: i64, parent: i64, key: i64, clen: i64) -> i64 {
+    ci = node_key_raw(parent, key)
+    if ci < 0 { return -3 }
+    child = node_child_raw(parent, ci)
+    left = be32(pgptr(parent) + be16(pgptr(parent) + phoff(parent) + 12 + ci * 2))
+    if child < 0 or left < 0 { return -3 }
+    succ = sys.slice_ptr(_succ[0..4096])
     n = leftmost_payload(child, succ)
     if n <= 0 { return -2 }
-    // usuń następcę z liścia (jest tam na pewno)
-    rc = del_index_key(child, succ, n)
+    if n > 4000 { return -3 }
+    if a_fits_if(ci, 4 + n, parent) == 0 {
+        // następnik się nie mieści: próbujemy poprzednika
+        pred = sys.slice_ptr(_pred[0..4096])
+        m = rightmost_payload(left, pred)
+        if m <= 0 { return -6 }
+        if m > 4000 { return -6 }
+        if a_fits_if(ci, 4 + m, parent) == 0 { return -6 }
+        cpy(succ, pred, m)
+        n = m
+    }
+    rc = del_index_key(root, succ, n)
     if rc != 0 { return rc }
-    // wstaw następcę w miejsce klucza promowanego
-    if a_load(parent) != 0 { return -1 }
+    // SZYBKA ŚCIEŻKA: podmiana klucza w węźle bez rozpakowania i zapisu całej strony.
+    r = node_key_swap(parent, ci, succ, n)
+    if r == 1 { return 0 }
+    if r == 2 {
+        // usunięte, a następnik nie wszedł — kończymy przebudową strony
+        if a_load(parent) != 0 { return -1 }
+        c = sys.slice_ptr(_cell[0..65536])
+        st32(c, child)
+        cpy(c + 4, succ, n)
+        a_ins(a_pos_key(succ), c, 4 + n)
+        if a_fits(parent) == 1 { return a_write(parent) }
+        return -6
+    }
+    // Usunięcie następcy mogło zmienić węzeł (unlink_empty zdejmuje puste strony).
+    // Szukamy klucza od nowa — po kluczu, nie po pozycji.
+    ci = node_cell_pos(parent, key)
+    if ci < 0 {
+        // Klucza nie ma już w węźle: unlink_empty zdjął ostatnią komórkę (tę samą,
+        // w której siedział usuwany klucz) i wstawił jego klucz z powrotem do
+        // liścia. Wtedy trzeba go usunąć z liścia, a następnik wstawić jako
+        // zwykły wpis — inaczej ginie następnik, a zostaje wpis po usuniętym
+        // wierszu (objaw: „row N missing from index").
+        rc = del_index_key(root, key, clen)
+        if rc != 0 { return rc }
+        return insert_at(root, succ, n, 0, 0)
+    }
     c = sys.slice_ptr(_cell[0..65536])
     st32(c, be32(a_ptr(ci)))
     cpy(c + 4, succ, n)
     a_del(ci)
     a_ins(ci, c, 4 + n)
-    return a_write(parent)
+    if a_fits(parent) == 1 { return a_write(parent) }
+    return -6
 }
 
 // usuń z poddrzewa `pg` klucz o podanym payloadzie (klucz leży w liściu)
-fn del_index_key(pg: i64, payload: i64, plen: i64) -> i64 {
-    // budujemy komórkę tymczasową: varint(plen) + payload
+// UWAGA: szukamy ZAWSZE od korzenia (nie od poddrzewa `child`). Inaczej liść,
+// z którego znika ostatni klucz, bywa zwalniany bez odlinkowania od rodzica —
+// ścieżka (_pp/_pc) nie zawierała wtedy poziomów nad poddrzewem i w drzewie
+// zostawał wskaźnik do wolnej strony (później przejmowanej przez tabelę).
+fn del_index_key(root: i64, cell: i64, clen: i64) -> i64 {
+    // `cell` to JUŻ pełna komórka (varint długości + payload) — taka sama, jaką
+    // trzyma liść. Wcześniej dokładaliśmy drugi varint i klucz-następca nigdy nie
+    // był znajdowany (błąd 5.3, wyszedł przy UPDATE kolumny indeksowanej).
     c = sys.slice_ptr(_cell2[0..65536])
-    a = vw(c, plen)
-    cpy(c + a, payload, plen)
-    leaf = find_leaf_i(pg, c)
+    cpy(c, cell, clen)
+    leaf = find_leaf_i(root, c)
     if leaf < 0 { return -1 }
     pos = idx_leaf_pos(leaf, c)
     if pos < 0 { return -3 }
-    rc = del_leaf_idx(leaf, pos)
+    rc = del_leaf_idx(root, leaf, pos)
     if rc < 0 { return rc }
-    if rc == 1 { return unlink_empty(leaf) }
+    if rc == 1 { return unlink_empty(root, leaf) }
     return 0
 }
 
 // ================= etap 5.3: UPDATE =================
 
 // kolumna n wiersza o danym rowid (serial type na pozycji 3 rekordu)
-pub fn get_row_n(root: i64, rowid: i64) -> i64 {
+// 1 = wiersz jest (wartosc w _gn_val, NULL-owosc w _gn_null), 0 = brak wiersza.
+// Wczesniej funkcja zwracala sama wartosc i uzywala -1 jako "brak" — przy n < 0
+// (poprawna wartosc) UPDATE/DELETE meldowal "nie ma wiersza".
+fn row_n(root: i64, rowid: i64) -> i64 {
+    _gn_ok = 0
+    _gn_val = 0
+    _gn_null = 0
     leaf = find_leaf_t(root, rowid)
-    if leaf < 0 { return -1 }
+    if leaf < 0 { return 0 }
     p = pgptr(leaf)
-    if p < 0 { return -1 }
+    if p < 0 { return 0 }
     h = phoff(leaf)
     nc = be16(p + h + 3)
     pos = leaf_pos_raw(p, leaf, rowid)
-    if pos >= nc { return -1 }
+    if pos >= nc { return 0 }
     cp = p + be16(p + h + 8 + pos * 2)
     a = vlen(cp)
-    if rdv(cp + a) != rowid { return -1 }
+    if rdv(cp + a) != rowid { return 0 }
     b = vlen(cp + a)
     pay = cp + a + b
     hs = rdv(pay)
@@ -1593,27 +2421,70 @@ pub fn get_row_n(root: i64, rowid: i64) -> i64 {
         k = k + 1
     }
     st = __mem_ld8(pay + o + 3)
-    if st == 8 { return 0 }
-    if st == 9 { return 1 }
-    if st == 0 { return 0 }
-    return read_int_be(off, ser_len(st), st)
+    _gn_ok = 1
+    if st == 0 { _gn_null = 1; _gn_val = 0; return 1 }
+    if st == 8 { _gn_val = 0; return 1 }
+    if st == 9 { _gn_val = 1; return 1 }
+    _gn_val = read_int_be(off, ser_len(st), st)
+    return 1
 }
+
+pub fn get_row_n(root: i64, rowid: i64) -> i64 {
+    if row_n(root, rowid) == 0 { return -1 }
+    return _gn_val
+}
+
 
 // podmiana wiersza: te same rowid, nowe wartości; indeks aktualizowany, gdy zmienia się n
 pub fn update_row(root_t: i64, root_i: i64, rowid: i64, cat: []u8, val: f64, n_new: i64) -> i64 {
-    n_old = get_row_n(root_t, rowid)
-    if n_old < 0 { return -1 }
-    rc = del_table(root_t, rowid)
-    if rc != 0 { return -2 }
-    clen = build_row_cell(rowid, cat, val, n_new)
+    return update_row_ex(root_t, root_i, rowid, cat, 0, val, 0, n_new, 0)
+}
+
+// Nadpisanie komórki w miejscu, gdy nowy rekord ma DOKŁADNIE tę samą długość.
+// Bez tego każde UPDATE robiło delete+insert: dwa zejścia po drzewie, a komórka
+// lądowała w innym miejscu strony — po 20 000 UPDATE-ów plik rósł o 209 stron
+// (2058 vs 1849 w sqlite3). Zwraca 1 = nadpisano, 0 = nie da się (długość inna).
+fn in_place_row(root: i64, rowid: i64, cell: i64, clen: i64) -> i64 {
+    leaf = find_leaf_t(root, rowid)
+    if leaf < 0 { return 0 }
+    p = pgptr(leaf)
+    if p < 0 { return 0 }
+    h = phoff(leaf)
+    nc = be16(p + h + 3)
+    pos = leaf_pos_raw(p, leaf, rowid)
+    if pos >= nc { return 0 }
+    cp = p + be16(p + h + 8 + pos * 2)
+    a = vlen(cp)
+    if rdv(cp + a) != rowid { return 0 }
+    oldlen = a + vlen(cp + a) + rdv(cp)
+    if oldlen != clen { return 0 }
+    cpy(cp, cell, clen)
+    mark_dirty(leaf)
+    return 1
+}
+
+pub fn update_row_ex(root_t: i64, root_i: i64, rowid: i64, cat: []u8, cat_null: i64, val: f64, val_null: i64, n_new: i64, n_new_null: i64) -> i64 {
+    if row_n(root_t, rowid) == 0 { return -1 }
+    n_old = _gn_val
+    n_old_null = _gn_null
+    clen = build_row_cell(rowid, cat, cat_null, val, val_null, n_new, n_new_null)
     c = sys.slice_ptr(_cell[0..65536])
-    rc = insert_at(root_t, c, clen, rowid, 1)
-    if rc != 0 { return -3 }
-    if n_old != n_new {
-        rc = del_index(root_i, n_old, rowid)
+    if in_place_row(root_t, rowid, c, clen) == 0 {
+        rc = del_table(root_t, rowid)
+        if rc != 0 { return -2 }
+        // komórkę budujemy PONOWNIE: del_table używa tych samych buforów
+        // roboczych i nadpisałby gotowy rekord (objaw: „Rowid out of order")
+        clen = build_row_cell(rowid, cat, cat_null, val, val_null, n_new, n_new_null)
+        c = sys.slice_ptr(_cell[0..65536])
+        rc = insert_at(root_t, c, clen, rowid, 1)
+        if rc != 0 { return -3 }
+    }
+    if n_old != n_new or n_old_null != n_new_null {
+        rc = del_index(root_i, n_old, rowid, n_old_null)
         if rc != 0 { return -4 }
-        clen2 = build_idx_cell(n_new, rowid)
-        rc = insert_at(root_i, c, clen2, 0, 0)
+        clen2 = build_idx_cell(n_new, rowid, n_new_null)
+        c2 = sys.slice_ptr(_cell[0..65536])
+        rc = insert_at(root_i, c2, clen2, 0, 0)
         if rc != 0 { return -5 }
     }
     return 0
@@ -1621,11 +2492,12 @@ pub fn update_row(root_t: i64, root_i: i64, rowid: i64, cat: []u8, val: f64, n_n
 
 // usunięcie wiersza: tabela + indeks
 pub fn delete_row(root_t: i64, root_i: i64, rowid: i64) -> i64 {
-    n = get_row_n(root_t, rowid)
-    if n < 0 { return -1 }
+    if row_n(root_t, rowid) == 0 { return -1 }
+    n = _gn_val
+    nq = _gn_null
     rc = del_table(root_t, rowid)
     if rc != 0 { return -2 }
-    rc = del_index(root_i, n, rowid)
+    rc = del_index(root_i, n, rowid, nq)
     if rc != 0 { return -3 }
     return 0
 }

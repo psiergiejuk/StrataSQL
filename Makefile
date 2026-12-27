@@ -5,6 +5,8 @@
 #   make check   — porównaj wyniki z sqlite3 (11 zapytań)
 #   make bench   — pomiar czasu: StrataSQL vs SQLite
 #   make repro   — uruchom reproduktory błędów kompilatora (patrz docs/BUGS-STRATA.md)
+#   make check-dml   — DML z SQL-a + transakcje: stan jak w sqlite3 (etap 5.4)
+#   make check-overflow — rekordy większe niż strona: overflow pages, długi TEXT, BLOB
 #   make check-index — kursor indeksu: skan w przód vs wstecz
 #   make check-sys   — warstwa systemowa zapisu (wymaga patcha std: fsync/msync)
 #
@@ -17,11 +19,11 @@ CC     ?= gcc
 CFLAGS ?= -O2
 SRC    := core/db.core core/sql.core
 
-.PHONY: all db build check check-index check-sys bench repro clean
+.PHONY: check-names check-real check-sqlite check-mass all db build check check-index check-sys check-dml bench repro clean
 
 all: build
 
-build: build/q build/qt build/ref_all build/idx_scan_check build/syscall_check build/pgtest build/wr_check build/ins_check build/dml_check
+build: build/q build/qt build/ref_all build/idx_scan_check build/syscall_check build/pgtest build/wr_check build/ins_check build/dml_check build/sqlsh
 
 $(DB):
 	@mkdir -p $(dir $(DB))
@@ -67,6 +69,7 @@ bench: build/qt build/ref_all $(DB)
 
 # reproduktory błędów STRATA (wymagają skompilowanego patcha, patrz README)
 repro: $(STRATA)
+	python3 tools/check_repro.py
 	$(STRATA) run core/repro_f64_array.core
 	$(STRATA) run core/repro_f64_acc.core
 	$(STRATA) run core/index_cursor_check.core
@@ -95,6 +98,42 @@ build/ins_check: core/ins_check.core core/bt.core core/wr.core $(STRATA)
 
 check-ins: build/ins_check build/q
 	python3 tools/check_ins.py
+
+# etap 5.4: DML z SQL-a + transakcje (BEGIN/COMMIT/ROLLBACK), stan jak w sqlite3
+build/sqlsh: core/sqlsh.core core/sql.core core/bt.core core/wr.core core/db.core $(STRATA)
+	@mkdir -p build
+	$(STRATA) build core/sqlsh.core -o $@
+
+check-dml: build/sqlsh $(DB)
+	python3 tools/check_dml.py --db $(DB)
+
+# etap 6: overflow pages, długi TEXT (do 256 kB), BLOB
+check-overflow: build/sqlsh
+	python3 tools/check_overflow.py
+
+# etap 5.7: jawne odmowy — WAL, UNIQUE, CHECK, FK, COLLATE, AUTOINCREMENT,
+# dodatkowe indeksy, triggery, indeks wielokolumnowy
+check-refuse: build/sqlsh
+	python3 tools/check_refuse.py
+
+# BUG #8: kompilator nie rozdziela nazw `var`/`buf` między modułami —
+# ta sama nazwa w dwóch modułach jednej binarki to jeden symbol (cicha korupcja).
+check-names:
+	python3 tools/check_names.py
+
+# wypis REAL na całej kolumnie: 200 000 wartości vs sqlite3 (`%!.15g`)
+check-real: build/sqlsh $(DB)
+	python3 tools/check_real.py --db $(DB)
+
+# czytnik na pliku napisanym przez sqlite3: REAL-e zapisane jako całkowite
+# (MEM_IntReal), mieszane typy, NULL-e, wartości skrajne
+check-sqlite: build/sqlsh $(DB)
+	python3 tools/check_sqlite.py --db $(DB)
+
+# etap 5.5b: masowe DELETE/UPDATE (kilka porcji po 65 536 wierszy, kasowanie
+# wszystkiego) — tu wcześniej ginęły dane, patrz docs/BUGS-STRATA.md #10
+check-mass: build/sqlsh $(DB)
+	python3 tools/check_mass.py
 
 # etap 5.3: DELETE, UPDATE, freelist
 build/dml_check: core/dml_check.core core/bt.core core/wr.core $(STRATA)

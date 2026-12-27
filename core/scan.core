@@ -4,7 +4,7 @@
 import std.sys
 import std.time
 
-buf _pun[16]
+buf _scpun[16]
 
 fn be16(p: i64) -> i64 = (__mem_ld8(p) << 8) | __mem_ld8(p + 1)
 
@@ -55,16 +55,16 @@ fn rd_int(p: i64, n: i64) -> i64 {
 }
 
 // f64 z 8 bajtow BE: type pun przez tablice f64 (STRATA nie ma __mem_ldf64)
-var _f8: [4]f64
+var _scf8: [4]f64
 
 fn rd_f64be(p: i64) -> f64 {
-    pan = sys.slice_ptr(_f8[0..4])
+    pan = sys.slice_ptr(_scf8[0..4])
     i = 7
     loop i >= 0 {
         __mem_st8(pan + (7 - i), __mem_ld8(p + i))
         i = i - 1
     }
-    return _f8[0]
+    return _scf8[0]
 }
 
 var g_rows: i64
@@ -206,7 +206,7 @@ if base < 0 { print("mmap failed"); exit(1) }
 psize = be16(base + 16)
 if psize == 1 { psize = 65536 }
 npage = be32(base + 28)
-ln = sys.slice_ptr(_pun[0..16])
+ln = sys.slice_ptr(_scpun[0..16])
 root = find_root(base, ln)
 print("plik={i64(size)} B, page={i64(psize)} B, stron={i64(npage)}, root(t)={i64(root)}")
 

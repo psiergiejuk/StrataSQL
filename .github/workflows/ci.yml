@@ -35,6 +35,12 @@ jobs:
       - name: Budowa i weryfikacja zgodności z sqlite3
         run: make STRATA=../Strata/build/strata db build check
 
+      - name: Rekordy większe niż strona (overflow pages, długi TEXT, BLOB)
+        run: make STRATA=../Strata/build/strata check-overflow
+
+      - name: Jawne odmowy (WAL, UNIQUE, CHECK, FK, COLLATE, AUTOINCREMENT, indeksy)
+        run: make STRATA=../Strata/build/strata check-refuse
+
       - name: Kursor indeksu (przód vs tył)
         run: make STRATA=../Strata/build/strata check-index
 

@@ -1,0 +1,27 @@
+// repro_braces.core — BUG kompilatora STRATA #5: nadmiarowy `}` jest przyjmowany
+// bez żadnego komunikatu i powstaje binarka.
+//
+// Oczekiwane zachowanie: błąd w rodzaju `error: unexpected '}'` (tak jak dla
+// BRAKUJĄCEGO `}` kompilator zgłasza `expected '}', got end of file`).
+// Rzeczywiste: kompilacja kończy się sukcesem (kod 0), tylko z ostrzeżeniem
+// W1001 o niewywołanym `main`.
+//
+// Skąd to wyszło: przy filtrowaniu linii diagnostycznych z core/sql.core
+// (2700 linii, 20 importów) zniknęła linia `loop i < _rn {` i został osierocony
+// `}` — 703 `{` na 704 `}`. Kompilator zbudował program, który padał SIGSEGV.
+// Bilans nawiasów w dużym module trzeba więc liczyć samemu.
+//
+//   strata build core/repro_braces.core -o /tmp/rb && /tmp/rb ; echo $?
+//
+// Uwaga: w tym pliku `main` nie jest wywołany, więc program nie robi nic —
+// chodzi wyłącznie o to, że kompilator nie zgłasza błędu.
+import std.sys
+
+fn main() {
+    i = 0
+    loop i < 3 {
+        print(i)
+        i = i + 1
+    }
+}
+}   // <-- nadmiarowy nawias: tu powinien być błąd kompilacji

@@ -20,17 +20,24 @@ na bazie 200 000 wierszy: **22,6 ms** w StrataSQL vs **86,3 ms** w `sqlite3 3.46
 | 2 | `SELECT` z projekcją, `WHERE`, `ORDER BY`, `LIMIT`, agregatami | ✅ |
 | 3 | seek po rowid, kursor indeksu, top-N, `GROUP BY` | ✅ |
 | 4a | odwrotny skan indeksu, indeks pokrywający, haszowany `GROUP BY`, leksykograficzny `ORDER BY` tekstu | ✅ |
-| 4b | overflow pages, BLOB, `DISTINCT`, `JOIN`, podzapytania | ⬜ |
+| 4b | `DISTINCT`, `JOIN`, podzapytania | ⬜ |
 | 5.0 ✅ | **enkoder strony**: przepisanie każdej strony w formie kanonicznej (`make check-page`) | ✅ |
 | 5.1 ✅ | **dziennik rollback + atomowy commit** w formacie SQLite, odtwarzanie po awarii (`make check-tx`) | ✅ |
 | 5.2 ✅ | **`INSERT`**: wstawianie w liściu, podziały stron, propagacja do korzenia, nowy korzeń, utrzymanie indeksu (`make check-ins`) | ✅ |
 | 5.3 ✅ | **`DELETE`/`UPDATE` + freelist**: usuwanie w miejscu, separatory, klucze promowane w indeksie, odzysk stron (`make check-del`) | ✅ |
-| 5.4 | SQL DML z `BEGIN/COMMIT/ROLLBACK` w `sql.core` | 🔧 w toku |
-| 5.5 | `UNIQUE`, indeksy wielokolumnowe, scalanie stron, jawne odmowy (WAL, `CHECK`, `FOREIGN KEY`, `COLLATE`, overflow) | ⬜ |
+| 5.4 ✅ | **SQL DML** z `BEGIN/COMMIT/ROLLBACK` w `sql.core` + powłoka `sqlsh` (`make check-dml`) | ✅ |
+| 5.5 | scalanie stron, `UNIQUE`, indeksy wielokolumnowe (utrzymanie w zapisie) | ⬜ |
+| 5.6 ✅ | **balansowanie liści indeksu**: rozlanie do prawego sąsiada zamiast podziału (2225 → 1918 stron po `UPDATE`+`DELETE`) | ✅ |
+| 5.8 ✅ | `!=` (alias `<>`), **naprawa `ORDER BY id DESC`** (zwracał rosnąco — cicho błędny), scalanie liści sprawdzone i wycofane (wynik negatywny, patrz `docs/PROGRESS.md`) | ✅ |
+| 6 ✅ | **overflow pages i BLOB**: rekordy do 256 kB czytane z łańcucha stron overflow, tekst/BLOB w całości, sortowanie i `GROUP BY` takich wierszy (`make check-overflow`) | ✅ |
+| 7 ✅ | **`DISTINCT`, `IN`, `LIKE 'prefiks%'`, `LIMIT n OFFSET m`**, `LIMIT` przy `GROUP BY`, `BLOB` > `TEXT` w porównaniach, teksty porównywane po całej długości | ✅ |
+| 8 ✅ | **`HAVING`** (agregaty także nieobecne w `SELECT`, obie ścieżki `GROUP BY`, `LIMIT/OFFSET` po odsianiu grup) + jawna odmowa dla `sum/min/max/avg` na kolumnie tekstowej (`make check`: 48/48) | ✅ |
+| 5.7 ✅ | **jawne odmowy**: WAL, `UNIQUE`, `CHECK`, `FOREIGN KEY`, `COLLATE`, `AUTOINCREMENT`, dodatkowe indeksy, triggery, indeks wielokolumnowy (`make check-refuse`) | ✅ |
 
-**18/18 zapytań testowych zgodnych z `sqlite3`** (`make check`), kursor indeksu sprawdzony
-w obie strony (`make check-index`), enkoder strony na 1847 stronach (`make check-page`),
-dziennik i trwałość w 7 scenariuszach (`make check-tx`) — w tym **dziennik naszej roboty
+**13/13 kontroli zielonych**, `make check` porównuje **48/48 zapytań** (w tym 3 jawne odmowy), `make check-overflow` **22/22**
+(długie rekordy, BLOB), `make check-refuse` **11/11** odmów dla konstrukcji, których zapis nie utrzyma,
+kursor indeksu sprawdzony w obie strony (`make check-index`), enkoder strony na 1847 stronach
+(`make check-page`), dziennik i trwałość w 7 scenariuszach (`make check-tx`) — w tym **dziennik naszej roboty
 odtwarzany przez `sqlite3` i dziennik `sqlite3` odtwarzany przez nasz kod**, za każdym razem
 z plikiem identycznym bajt w bajt.
 
@@ -56,16 +63,29 @@ Bez patcha działa wszystko poza **agregatami** i tablicami `var a: [N]f64` — 
 ## Co jest obsługiwane
 
 ```sql
-SELECT * | kolumna[, ...] | rowid | id (alias PK)
+SELECT [DISTINCT] * | kolumna[, ...] | rowid | id (alias PK)
        count(*) | count(kol) | sum | min | max | avg
 FROM tabela
-[WHERE kol {= != > >=} literal [AND ...]]
+[WHERE kol {= != > >= < <=} literal [AND ...]]
+[WHERE kol [NOT] IN (literał, ...)]         -- do 16 wartości
+[WHERE kol [NOT] LIKE 'prefiks%']           -- tylko prefiks, bez `_`
 [GROUP BY kol]
+[HAVING agregat {= != < <= > >=} liczba [AND ...]]
 [ORDER BY kol [ASC|DESC]]
-[LIMIT n]
+[LIMIT n [OFFSET m] | LIMIT m, n]
 ```
 
 - literały: liczby całkowite, zmiennoprzecinkowe, tekst w apostrofach;
+- **rekordy większe niż strona** (do 256 kB) czytane z łańcucha stron overflow —
+  długi tekst i BLOB wychodzą w całości, także przy `ORDER BY` i `GROUP BY`;
+- **`HAVING`** — filtr po agregatach (`count(*)`, `count(kol)`, `sum`, `min`, `max`,
+  `avg`), także po agregacie nieobecnym w `SELECT`; działa w obu ścieżkach `GROUP BY`
+  i przy agregacie bez grupowania;
+- **`DISTINCT`** (także wielokolumnowy), **`IN (...)`**, **`LIKE 'prefiks%'`**
+  (bez rozróżniania wielkości liter, jak `sqlite3`) oraz **`LIMIT n OFFSET m`**
+  / `LIMIT m, n` — `LIMIT` działa też przy `GROUP BY`;
+- porównania tekstów idą po **całej wartości** (nie po 256-bajtowym prefiksie),
+  a kolejność klas wartości jest jak w SQLite: `BLOB` > `TEXT`;
 - plan dostępu: **seek po rowid**, **kursor indeksu** (w przód i **wstecz**),
   **indeks pokrywający** (bez czytania tabeli), skan sekwencyjny; wybór poprzedza
   **sonda kosztowa** (indeks opłaca się tylko dla małego zakresu);
@@ -163,11 +183,17 @@ patches/
 
 0. **zapis** — audyt i plan krok po kroku: [docs/ZAPIS.md](docs/ZAPIS.md) (zaczynamy od dziennika
    i atomowego commitu, bo bez tego reszta jest nieodpowiedzialna),
-1. overflow pages i BLOB (dziś czytnik nie obsługuje rekordów większych niż strona),
-2. indeksy wielokolumnowe i pokrywające (`WHERE a=? AND b=?`),
-3. `DISTINCT`, `IN`, `LIKE 'prefiks%'`, `LIMIT n OFFSET m`,
-4. szybszy sorter: sortowanie przez wstawianie dla małych `LIMIT` + wpis 24 B dla liczb,
-5. `JOIN`, podzapytania — świadomie poza zakresem.
+1. indeksy wielokolumnowe i pokrywające (`WHERE a=? AND b=?`),
+2. `min`/`max` na kolumnie tekstowej (dziś jawna odmowa) — potrzebny porządek
+   leksykograficzny w agregatach, nie tylko liczbowy,
+3. porządek `BLOB` vs `TEXT` w `ORDER BY` (w porównaniach `WHERE` już poprawiony;
+   sortowanie nadal traktuje BLOB jak tekst),
+4. zapis rekordów z overflow (dziś `INSERT`/`UPDATE` przyjmują tylko rekord
+   mieszczący się w komórce strony; dłuższy literał → jawna odmowa),
+5. `LIKE` z `_` i `%` w środku wzorca, wyrażenia w `HAVING` (`sum(n)/2223 > 0`),
+   `LIMIT` z ujemną wartością (`LIMIT -1 OFFSET n`) — dziś jawne odmowy,
+6. szybszy sorter: sortowanie przez wstawianie dla małych `LIMIT` + wpis 24 B dla liczb,
+7. `JOIN`, podzapytania — świadomie poza zakresem.
 
 Pierwszeństwo ma to, co daje mierzalny efekt: pozycje 1 i 2 zmieniają plan dostępu.
 

@@ -1,0 +1,106 @@
+diff --git a/compiler/src/32_decls.core b/compiler/src/32_decls.core
+index 856403a..f2affee 100644
+--- a/compiler/src/32_decls.core
++++ b/compiler/src/32_decls.core
+@@ -86,6 +86,14 @@ fn parse_var_decl() {
+         ns = tok.start[nidx]
+         nl = tok.length[nidx]
+         g_tok_i = nidx + 1
++        # BUG #8: modułowe `var` i `buf` dzielą JEDNĄ przestrzeń nazw — druga
++        # deklaracja tej samej nazwy w innym module trafia w ten sam symbol i
++        # zapis przez jedną deklarację po cichu niszczy drugą (tak `buf _ht[917504]`
++        # z jednego modułu kasował `var _ht: [16384]i64` z drugiego → SIGSEGV).
++        # Teraz to błąd kompilacji, a nie cicha korupcja.
++        if g_in_fn == 0 and (find_gvar_idx(ns, nl) >= 0 or find_buf_idx(ns, nl) >= 0) {
++            diag_err(nidx, "E2010", "duplicate module-level data name: `var`/`buf` share one namespace across modules (writes to one silently corrupt the other) — rename one of them")
++        }
+         ro_off = alloc_rw_slot8()
+         lim_need("gvars", g_gvar_cnt, 2048)
+         gid = g_gvar_cnt
+diff --git a/compiler/src/36_loop_opt.core b/compiler/src/36_loop_opt.core
+index b008c4f..8f5185a 100644
+--- a/compiler/src/36_loop_opt.core
++++ b/compiler/src/36_loop_opt.core
+@@ -976,6 +976,22 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
+     has_ret = 0
+     has_sdi_bad = 0
+     if g_cov_mode == 1 { has_sdi_bad = 1 }
++    # BUG (frame/rejestr): warunek pętli jest wykonywany przed KAŻDĄ iteracją,
++    # więc wywołanie w warunku niszczy rejestry tak samo jak wywołanie w ciele.
++    # Bez tego skanowania `loop db.next() == 1 { n = n + 1 }` promował `n` do
++    # rejestru, wywołanie go kasowało i pętla liczyła 4 zamiast 199 425.
++    ci = start_tok
++    loop ci < k {
++        if tok.kind[ci] == 1 {
++            cs0 = tok.start[ci]; cl0 = tok.length[ci]
++            if ci + 1 < g_tok_cnt and tok.kind[ci + 1] == 4 {
++                if _is_guaranteed_inline_call(ci) == 0 { has_call = 1 }
++            } else if tok_is(cs0, cl0, "match") == 1 or tok_is(cs0, cl0, "buf") == 1 or tok_is(cs0, cl0, "table") == 1 or tok_is(cs0, cl0, "print") == 1 or tok_is(cs0, cl0, "fmt") == 1 or tok_is(cs0, cl0, "os") == 1 or find_slicevar_slot(cs0, cl0) >= 0 {
++                has_sdi_bad = 1
++            }
++        }
++        ci += 1
++    }
+     loop end_tok < g_tok_cnt and d > 0 {
+         tk = tok.kind[end_tok]
+         if tk == 12 { return 0 }
+diff --git a/compiler/src/40_stmt_fn.core b/compiler/src/40_stmt_fn.core
+index 875f9f0..161bee6 100644
+--- a/compiler/src/40_stmt_fn.core
++++ b/compiler/src/40_stmt_fn.core
+@@ -813,6 +813,10 @@ fn parse_buf_decl() {
+         sz = 8
+     }
+     eat_req(31)
++    # j.w. (BUG #8) — `buf` w module nie może przykryć `var`/`buf` z innego modułu
++    if g_buf_scope == 0 and (find_buf_idx(ns, nl) >= 0 or find_gvar_idx(ns, nl) >= 0) {
++        diag_err(nidx, "E2010", "duplicate module-level data name: `var`/`buf` share one namespace across modules (writes to one silently corrupt the other) — rename one of them")
++    }
+     lim_need("bufs", g_buf_cnt, 1024)
+     bid = g_buf_cnt
+     bufs.start[bid] = ns
+diff --git a/tools/strata_dev.core b/tools/strata_dev.core
+index 5490e59..2815cdf 100644
+--- a/tools/strata_dev.core
++++ b/tools/strata_dev.core
+@@ -7,7 +7,7 @@ import std.sys
+ import std.time
+ import strata_common
+ 
+-buf _st_digits[24]
++buf _dv_st_digits[24]
+ buf _dp_argv[16]
+ buf _dp_dir_lit[32]
+ buf _dp_dn_lit[16]
+@@ -311,13 +311,13 @@ fn _dp_put_dec_out(pos: i64, val: i64) -> i64 {
+     }
+     t0 = 0
+     loop n > 0 and t0 < 22 {
+-        _st_digits[t0] = 48 + (n % 10)
++        _dv_st_digits[t0] = 48 + (n % 10)
+         n = n / 10
+         t0 += 1
+     }
+     loop t0 > 0 {
+         t0 -= 1
+-        _dp_out[pos] = _st_digits[t0]
++        _dp_out[pos] = _dv_st_digits[t0]
+         pos += 1
+     }
+     return pos
+@@ -360,13 +360,13 @@ fn _dp_put_dec_proc(pos: i64, val: i64) -> i64 {
+     n = val
+     t0 = 0
+     loop n > 0 and t0 < 20 {
+-        _st_digits[t0] = 48 + (n % 10)
++        _dv_st_digits[t0] = 48 + (n % 10)
+         n = n / 10
+         t0 += 1
+     }
+     loop t0 > 0 {
+         t0 -= 1
+-        _dp_proc[pos] = _st_digits[t0]
++        _dp_proc[pos] = _dv_st_digits[t0]
+         pos += 1
+     }
+     return pos

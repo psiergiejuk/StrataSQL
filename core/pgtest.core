@@ -76,26 +76,24 @@ fn rdv(p: i64) -> i64 {
     return v
 }
 
-// Ile bajtów payloadu leży w komórce, a ile w stronach overflow (SQLite: „local payload").
-//   P — pełny rozmiar payloadu, U — maksimum użyteczne dla danego typu strony.
-fn local_len(P: i64, U: i64) -> i64 {
-    if P <= U { return P }
-    M = ((U - 12) * 32) / 255 - 23
-    if P <= M { return P }
-    K = M + ((P - M) % (U - 4))
-    return K
+// Ile bajtów payloadu leży w komórce (reszta w stronach overflow).
+// Wzór SQLite: próg = max dla typu strony, spadek do min gdy wynik > próg.
+fn local_len(P: i64, maxL: i64) -> i64 {
+    if P <= maxL { return P }
+    minL = ((_psize - 12) * 32) / 255 - 23
+    n = minL + ((P - minL) % (_psize - 4))
+    if n > maxL { n = minL }
+    return n
 }
 
 // Długość komórki w bajtach, licząc z jej wnętrza (a nie z odległości do sąsiada,
 // bo między komórkami mogą leżeć dziury i bloki wolne).
 fn cell_len(p: i64, t: i64) -> i64 {
-    U1 = _psize - 35                 // tabela: maksymalny payload lokalny w liściu
-    U2 = ((_psize - 12) * 64) / 255 - 23   // indeks: to samo dla liścia indeksu
     if t == 13 {                     // liść tabeli: varint(P) varint(rowid) payload [overflow]
         a = vlen(p)
         P = rdv(p)
         b = vlen(p + a)
-        L = local_len(P, U1)
+        L = local_len(P, _psize - 35)
         n = a + b + L
         if L < P { n = n + 4 }
         return n
@@ -106,7 +104,7 @@ fn cell_len(p: i64, t: i64) -> i64 {
     if t == 10 {                     // liść indeksu: varint(P) payload [overflow]
         a = vlen(p)
         P = rdv(p)
-        L = local_len(P, U2)
+        L = local_len(P, ((_psize - 12) * 64) / 255 - 23)
         n = a + L
         if L < P { n = n + 4 }
         return n
@@ -114,7 +112,7 @@ fn cell_len(p: i64, t: i64) -> i64 {
     if t == 2 {                      // węzeł indeksu: 4B dziecko + varint(P) payload [overflow]
         a = vlen(p + 4)
         P = rdv(p + 4)
-        L = local_len(P, U2)
+        L = local_len(P, ((_psize - 12) * 64) / 255 - 23)
         n = 4 + a + L
         if L < P { n = n + 4 }
         return n

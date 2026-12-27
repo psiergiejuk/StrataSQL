@@ -1,0 +1,11 @@
+// repro_collide_a.core — część reproduktora BUG #8 (patrz docs/BUGS-STRATA.md).
+// Ten moduł trzyma tablicę f64 pod nazwą globalną `_col`.
+var _col: [4]f64
+
+fn a_set() {
+    _col[0] = 1.0
+    _col[1] = 2.0
+    return 0
+}
+
+fn a_get() -> i64 = i64(_col[0] * 1000.0) * 1000 + i64(_col[1] * 1000.0)

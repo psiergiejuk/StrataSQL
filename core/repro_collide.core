@@ -1,0 +1,14 @@
+// repro_collide.core — reproduktor BUG #8: nazwy `var`/`buf` nie są rozdzielone
+// między modułami, więc `buf _col[64]` z repro_collide_b.core dzieli pamięć
+// z `var _col: [4]f64` z repro_collide_a.core.
+//
+// Oczekiwane (poprawne) wyjście:      1002000 / 1002000
+// Rzeczywiste (BUG #8):               1002000 / 0      <- zapis do bufora wyzerował tablicę
+import std.sys
+import repro_collide_a
+import repro_collide_b
+
+repro_collide_a.a_set()
+print(repro_collide_a.a_get())
+repro_collide_b.b_fill()
+print(repro_collide_a.a_get())
