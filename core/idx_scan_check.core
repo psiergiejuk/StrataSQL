@@ -1,0 +1,64 @@
+// idx_scan_check.core — kontrola kursora indeksu: przód vs tył.
+// Sprawdza, że skan wstecz daje tę samą liczbę wpisów, klucze ściśle malejąco
+// i dokładnie odwrotną kolejność niż skan w przód (wpisy stron wnętrza też).
+//
+//   build/idx_scan_check build/bench.db
+import std.sys
+import std.os
+import db
+
+var _n_fwd: i64
+var _n_rev: i64
+var _ok: i64
+var _prev: i64
+var _first_rev: i64
+var _last_fwd: i64
+var _bad: i64
+
+path = "build/bench.db"
+if os.argc() > 1 { path = os.argv(1) }
+if db.open_db(path) != 0 { print("open_db: blad"); exit(1) }
+db.load_schema()
+tn = "t"
+cn = "n"
+root = db.table_p(sys.slice_ptr(tn[0..tn.len]), tn.len)
+ir = db.idx_root_for(sys.slice_ptr(tn[0..tn.len]), tn.len, sys.slice_ptr(cn[0..cn.len]), cn.len)
+print("tabela: root={root}, indeks idx_n: root={ir}")
+
+// 1) w przód
+_n_fwd = 0
+_last_fwd = 0
+db.idx_open(ir)
+loop db.idx_next() == 1 {
+    _last_fwd = db.idx_key_int()
+    _n_fwd = _n_fwd + 1
+}
+
+// 2) wstecz
+_n_rev = 0
+_prev = 2000000000
+_ok = 1
+_first_rev = -1
+db.idx_open_last(ir)
+loop db.idx_prev() == 1 {
+    k = db.idx_key_int()
+    if _first_rev < 0 { _first_rev = k }
+    if k > _prev { _ok = 0 }
+    _prev = k
+    _n_rev = _n_rev + 1
+}
+
+// 3) zgodność końców
+_bad = 0
+if _n_fwd != _n_rev { _bad = 1 }
+if _ok == 0 { _bad = 1 }
+if _first_rev != _last_fwd { _bad = 1 }
+
+print("w przod: {_n_fwd} wpisow, ostatni klucz {_last_fwd}")
+print("wstecz:  {_n_rev} wpisow, pierwszy klucz {_first_rev}, klucze malejaco={_ok}")
+if _bad == 1 {
+    print("BLAD: skany sie nie zgadzaja")
+    exit(2)
+}
+print("OK: kursor dwukierunkowy spojny")
+exit(0)

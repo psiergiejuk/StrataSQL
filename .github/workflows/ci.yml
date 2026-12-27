@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # Kompilator STRATA jest przypięty do konkretnego commita: wyniki i czasy
+      # mają sens tylko dla tej wersji. Podniesienie pinu = świadoma zmiana.
+      STRATA_REF: 9f9e28043b2a48b70807d1cde0cad12d071dc16c
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zależności systemowe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential sqlite3 python3 patch
+
+      - name: Kompilator STRATA (pin 9f9e280 + patch tablic f64)
+        run: sh scripts/setup-strata.sh ../Strata
+
+      - name: Baza testowa — powtarzalność generatora
+        run: |
+          python3 tools/gen.py --out /tmp/gen_a.db
+          python3 tools/gen.py --out /tmp/gen_b.db
+          cmp /tmp/gen_a.db /tmp/gen_b.db
+          echo "generator: identyczny plik przy tym samym seedzie"
+
+      - name: Budowa i weryfikacja zgodności z sqlite3
+        run: make STRATA=../Strata/build/strata db build check
+
+      - name: Kursor indeksu (przód vs tył)
+        run: make STRATA=../Strata/build/strata check-index
+
+      - name: Warstwa systemowa zapisu (fsync/msync/pread64/mmap RW)
+        run: make STRATA=../Strata/build/strata check-sys
+
+      - name: Reproduktory błędów kompilatora
+        run: make STRATA=../Strata/build/strata repro
+
+      - name: Pomiar czasu (informacyjnie, bez progu)
+        run: make STRATA=../Strata/build/strata bench

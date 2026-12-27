@@ -1,0 +1,24 @@
+// Reproduktor: akumulator w tablicy `[N]f64` (wzorzec `a[i] = a[i] + x`).
+// PRZED patchem: smieci/INT64_MIN. PO patchu: 12500 (10 x 1.25 = 12,5 * 1000) i 2500 (10 x 0,25).
+import std.sys
+
+var acc: [8]f64
+
+fn p(label: []u8, v: i64) {
+    sys.write(1, sys.slice_ptr(label), label.len)
+    print("{v}")
+}
+
+fn sum_loop(slot: i64, step: f64, n: i64) -> f64 {
+    acc[slot] = 0.0
+    k = 0
+    loop k < n {
+        acc[slot] = acc[slot] + step
+        k = k + 1
+    }
+    return acc[slot]
+}
+
+p("10 x 1.25 (oczek. 12500) = ", i64(sum_loop(0, 1.25, 10) * 1000.0))
+p("10 x 0.25 (oczek. 2500)  = ", i64(sum_loop(3, 0.25, 10) * 1000.0))
+exit(0)

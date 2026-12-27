@@ -1,0 +1,1410 @@
+// sql.core — Etap 2 (Pareto 20%): podzbiór SQL nad plikiem SQLite.
+//   SELECT <*|kolumny|agregaty> FROM <tabela> [WHERE kol OP literal [AND ...]]
+//          [ORDER BY kol [ASC|DESC]] [LIMIT n]
+// Obsługa: projekcja, WHERE (i64/f64/text, AND), ORDER BY 1 kolumna, LIMIT,
+// agregaty count(*)/count/sum/min/max/avg. Tylko odczyt.
+import std.sys
+import db
+
+var _ag_sumf: [16]f64
+var _ag_min: [16]f64
+var _ag_max: [16]f64
+var _ag_sumi: [16]i64
+var _ag_cnt: [16]i64
+var _ag_has: [16]i64
+var _ag_int: [16]i64
+var _pj_name_off: [16]i64
+var _pj_name_len: [16]i64
+var _wc_name_off: [8]i64
+var _wc_name_len: [8]i64
+var _ob_name_off: i64
+var _ob_name_len: i64
+var _f64pun: [4]f64
+// ---------- wyjście ----------
+buf _ob[64]
+buf _nb[256]
+
+var _quiet: i64
+var _w_seek: i64
+var _w_stop: i64
+var _topk: i64
+var _root: i64
+var _scan_mode: i64       // 0 = tabela, 1 = indeks w przód, 2 = indeks wstecz
+var _use_idx: i64
+var _ix_root: i64
+var _ix_low: i64
+var _ix_high: i64
+var _ix_lo_on: i64        // czy dolna/górna granica zakresu jest ustalona
+var _ix_hi_on: i64
+var _ix_rev: i64          // 1 = skan indeksu malejąco (ORDER BY ... DESC)
+var _ix_ord: i64          // 1 = kolejność indeksu JEST kolejnością wyniku (bez sortowania)
+var _ix_cov: i64          // 1 = indeks pokrywa wszystkie kolumny zapytania (bez czytania tabeli)
+var _ix_ocol: i64         // kolumna tabeli, po której jest bieżący indeks
+var _srt_txt: i64         // 1 = sortowanie leksykograficzne tekstu
+var _gb_on: i64
+var _gb_off: i64
+var _gb_len: i64
+var _gb_col: i64
+
+pub fn set_quiet(v: i64) {
+    _quiet = v
+}
+
+fn wr(txt: []u8) {
+    if _quiet == 1 { return }
+    sys.write(1, sys.slice_ptr(txt), txt.len)
+}
+
+fn wi(v: i64) {
+    if _quiet == 1 { return }
+    p = sys.slice_ptr(_ob[0..64])
+    if v == 0 { __mem_st8(p, 48); sys.write(1, p, 1); return }
+    neg = 0
+    x = v
+    if x < 0 { neg = 1; x = 0 - x }
+    n = 0
+    loop x > 0 {
+        __mem_st8(p + n, 48 + (x % 10))
+        x = x / 10
+        n = n + 1
+    }
+    if neg == 1 { __mem_st8(p + n, 45); n = n + 1 }
+    i = 0
+    loop i < n / 2 {
+        a = __mem_ld8(p + i)
+        b = __mem_ld8(p + n - 1 - i)
+        __mem_st8(p + i, b)
+        __mem_st8(p + n - 1 - i, a)
+        i = i + 1
+    }
+    sys.write(1, p, n)
+}
+
+fn wf6(v: f64) {
+    if _quiet == 1 { return }
+    x = v
+    if x < 0.0 { wr("-"); x = 0.0 - x }
+    ip = i64(x)
+    # zaokraglenie do 6 miejsc (sqlite3 tez zaokragla, nie ucina)
+    fr = i64((x - f64(ip)) * 1000000.0 + 0.5)
+    if fr >= 1000000 { fr = 999999 }
+    if fr > 999999 { fr = 999999 }
+    wi(ip)
+    wr(".")
+    d = 100000
+    loop d > 0 {
+        wi(fr / d)
+        fr = fr - (fr / d) * d
+        d = d / 10
+    }
+}
+
+// ---------- lekser ----------
+buf _txt[4096]
+var _tk: [512]i64        // rodzaj tokenu
+var _tv: [512]i64        // wartosc liczbowa / offset tekstu
+var _tl: [512]i64        // dlugosc tekstu
+var _tn: i64             // liczba tokenow
+var _tused: i64
+
+// rodzaje: 1=ident 2=int 3=float 4=string 5=op 6=star 7=comma 8=lparen 9=rparen 10=eof
+fn lower(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return c + 32 }
+    return c
+}
+
+fn kw(a: i64, b: i64, s: []u8) -> i64 {
+    if b - a != s.len { return 0 }
+    i = 0
+    loop i < s.len {
+        if lower(__mem_ld8(a + i)) != lower(i64(s[i])) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn is_digit(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return 1 }
+    return 0
+}
+
+fn is_alpha(c: i64) -> i64 {
+    c = lower(c)
+    if c >= 97 and c <= 122 { return 1 }
+    if c == 95 { return 1 }
+    return 0
+}
+
+fn lex(src: i64, len: i64) {
+    _tn = 0
+    _tused = 0
+    p = 0
+    loop p < len {
+        c = __mem_ld8(src + p)
+        if c == 32 or c == 9 or c == 10 or c == 13 { p = p + 1 } else {
+            if c == 42 { _tk[_tn] = 6; _tn = _tn + 1; p = p + 1 }
+            else if c == 44 { _tk[_tn] = 7; _tn = _tn + 1; p = p + 1 }
+            else if c == 40 { _tk[_tn] = 8; _tn = _tn + 1; p = p + 1 }
+            else if c == 41 { _tk[_tn] = 9; _tn = _tn + 1; p = p + 1 }
+            else if c == 39 {
+                // 'string'
+                p = p + 1
+                _tk[_tn] = 4
+                _tv[_tn] = _tused
+                s = p
+                loop p < len and __mem_ld8(src + p) != 39 { p = p + 1 }
+                _tl[_tn] = p - s
+                k = 0
+                loop k < _tl[_tn] {
+                    __mem_st8(sys.slice_ptr(_txt[0..4096]) + _tused + k, __mem_ld8(src + s + k))
+                    k = k + 1
+                }
+                _tused = _tused + _tl[_tn]
+                _tn = _tn + 1
+                p = p + 1
+            }
+            else if is_digit(c) {
+                st = p
+                isf = 0
+                loop p < len and (is_digit(__mem_ld8(src + p)) or __mem_ld8(src + p) == 46) {
+                    if __mem_ld8(src + p) == 46 { isf = 1 }
+                    p = p + 1
+                }
+                if isf == 1 {
+                    _tk[_tn] = 3
+                    // wartosc f64 budowana recznie: int.frac
+                    ip = 0
+                    q = st
+                    loop q < p and __mem_ld8(src + q) != 46 {
+                        ip = ip * 10 + (__mem_ld8(src + q) - 48)
+                        q = q + 1
+                    }
+                    frac = 0.0
+                    sc = 0.1
+                    q = q + 1
+                    loop q < p {
+                        frac = frac + f64(__mem_ld8(src + q) - 48) * sc
+                        sc = sc * 0.1
+                        q = q + 1
+                    }
+                    // zapisujemy jako (int czesc) i (frac*1e6) w dwoch slowach
+                    _tv[_tn] = ip
+                    _tl[_tn] = i64(frac * 1000000.0)
+                } else {
+                    _tk[_tn] = 2
+                    v = 0
+                    q = st
+                    loop q < p {
+                        v = v * 10 + (__mem_ld8(src + q) - 48)
+                        q = q + 1
+                    }
+                    _tv[_tn] = v
+                }
+                _tn = _tn + 1
+            }
+            else if is_alpha(c) {
+                st = p
+                loop p < len and (is_alpha(__mem_ld8(src + p)) or is_digit(__mem_ld8(src + p))) { p = p + 1 }
+                _tk[_tn] = 1
+                _tv[_tn] = st
+                _tl[_tn] = p - st
+                // zapisz tekst do bufora
+                k = 0
+                loop k < _tl[_tn] {
+                    __mem_st8(sys.slice_ptr(_txt[0..4096]) + _tused + k, __mem_ld8(src + st + k))
+                    k = k + 1
+                }
+                _tv[_tn] = _tused
+                _tused = _tused + _tl[_tn]
+                _tn = _tn + 1
+            }
+            else {
+                // operatory: = <> <= >= < >
+                _tk[_tn] = 5
+                if c == 61 { _tv[_tn] = 0; p = p + 1 }
+                else if c == 60 {
+                    if p + 1 < len and __mem_ld8(src + p + 1) == 62 { _tv[_tn] = 1; p = p + 2 }
+                    else if p + 1 < len and __mem_ld8(src + p + 1) == 61 { _tv[_tn] = 3; p = p + 2 }
+                    else { _tv[_tn] = 2; p = p + 1 }
+                }
+                else if c == 62 {
+                    if p + 1 < len and __mem_ld8(src + p + 1) == 61 { _tv[_tn] = 5; p = p + 2 }
+                    else { _tv[_tn] = 4; p = p + 1 }
+                }
+                else { p = p + 1 }
+                _tn = _tn + 1
+            }
+        }
+    }
+    _tk[_tn] = 10
+    _tn = _tn + 1
+}
+
+// ---------- parser ----------
+// projekcja
+var _pj_kind: [16]i64    // 0=kolumna 1=count(*) 2=sum 3=min 4=max 5=avg
+var _pj_col: [16]i64     // indeks kolumny w schemacie (-1 dla count(*))
+var _pj_n: i64
+// WHERE
+var _wc_col: [8]i64
+var _wc_op: [8]i64
+var _wc_kind: [8]i64     // 0=int 1=float 2=text
+var _wc_i: [8]i64
+var _wc_f: [8]f64
+var _wc_toff: [8]i64
+var _wc_tlen: [8]i64
+var _wc_n: i64
+var _ob_col: i64         // -2 brak, -1 rowid, >=0 kolumna
+var _ob_desc: i64
+var _lim: i64
+var _tname_off: i64
+var _tname_len: i64
+var _p: i64
+var _err: i64
+var _src: i64
+var _srclen: i64
+
+fn tok_is_kw(i: i64, s: []u8) -> i64 {
+    if _tk[i] != 1 { return 0 }
+    return kw(sys.slice_ptr(_txt[0..4096]) + _tv[i], sys.slice_ptr(_txt[0..4096]) + _tv[i] + _tl[i], s)
+}
+
+fn tok_text(i: i64) -> i64 = sys.slice_ptr(_txt[0..4096]) + _tv[i]
+
+fn f64_from_parts(ip: i64, fr: i64) -> f64 = f64(ip) + f64(fr) / 1000000.0
+
+fn parse() -> i64 {
+    _err = 0
+    _pj_n = 0
+    _wc_n = 0
+    _ob_col = -2
+    _ob_desc = 0
+    _lim = -1
+    _p = 0
+    if _tn == 0 { _err = 1; return 1 }
+    if tok_is_kw(_p, "select") == 0 { _err = 2; return 2 }
+    _p = _p + 1
+    // projekcja
+    loop 1 == 1 {
+        if _tk[_p] == 6 {                        // *
+            _pj_kind[_pj_n] = 0
+            _pj_col[_pj_n] = -2                  // -2 = wszystkie
+            _pj_n = _pj_n + 1
+            _p = _p + 1
+        } else if _tk[_p] == 1 {
+            // agregat?
+            if tok_is_kw(_p, "count") == 1 or tok_is_kw(_p, "sum") == 1 or tok_is_kw(_p, "min") == 1 or tok_is_kw(_p, "max") == 1 or tok_is_kw(_p, "avg") == 1 {
+                k = 0
+                if tok_is_kw(_p, "count") == 1 { k = 1 }
+                if tok_is_kw(_p, "sum") == 1 { k = 2 }
+                if tok_is_kw(_p, "min") == 1 { k = 3 }
+                if tok_is_kw(_p, "max") == 1 { k = 4 }
+                if tok_is_kw(_p, "avg") == 1 { k = 5 }
+                _p = _p + 1
+                if _tk[_p] != 8 { _err = 3; return 3 }
+                _p = _p + 1
+                _pj_kind[_pj_n] = k
+                if _tk[_p] == 6 { _pj_col[_pj_n] = -1; _p = _p + 1 }
+                else {
+                    _pj_col[_pj_n] = -3
+                    _pj_name_off[_pj_n] = _tv[_p]
+                    _pj_name_len[_pj_n] = _tl[_p]
+                    _p = _p + 1
+                }
+                if _tk[_p] != 9 { _err = 4; return 4 }
+                _p = _p + 1
+            } else {
+                _pj_kind[_pj_n] = 0
+                _pj_col[_pj_n] = -3                  // -3 = nazwa do rozwiązania
+                _pj_name_off[_pj_n] = _tv[_p]
+                _pj_name_len[_pj_n] = _tl[_p]
+                _p = _p + 1
+            }
+            _pj_n = _pj_n + 1
+        } else { _err = 5; return 5 }
+        if _tk[_p] == 7 { _p = _p + 1 } else { break }
+    }
+    // FROM
+    if tok_is_kw(_p, "from") == 0 { _err = 6; return 6 }
+    _p = _p + 1
+    if _tk[_p] != 1 { _err = 7; return 7 }
+    _tname_off = _tv[_p]
+    _tname_len = _tl[_p]
+    _p = _p + 1
+    // WHERE
+    if tok_is_kw(_p, "where") == 1 {
+        _p = _p + 1
+        loop 1 == 1 {
+            if _tk[_p] != 1 { _err = 8; return 8 }
+            _wc_col[_wc_n] = -3
+            _wc_name_off[_wc_n] = _tv[_p]
+            _wc_name_len[_wc_n] = _tl[_p]
+            _p = _p + 1
+            if _tk[_p] != 5 { _err = 9; return 9 }
+            _wc_op[_wc_n] = _tv[_p]
+            _p = _p + 1
+            if _tk[_p] == 2 { _wc_kind[_wc_n] = 0; _wc_i[_wc_n] = _tv[_p]; _p = _p + 1 }
+            else if _tk[_p] == 3 { _wc_kind[_wc_n] = 1; _wc_f[_wc_n] = f64_from_parts(_tv[_p], _tl[_p]); _p = _p + 1 }
+            else if _tk[_p] == 4 { _wc_kind[_wc_n] = 2; _wc_toff[_wc_n] = _tv[_p]; _wc_tlen[_wc_n] = _tl[_p]; _p = _p + 1 }
+            else { _err = 10; return 10 }
+            _wc_n = _wc_n + 1
+            if tok_is_kw(_p, "and") == 1 { _p = _p + 1 } else { break }
+        }
+    }
+    // GROUP BY
+    _gb_on = 0
+    if tok_is_kw(_p, "group") == 1 {
+        _p = _p + 1
+        if tok_is_kw(_p, "by") == 0 { _err = 13; return 13 }
+        _p = _p + 1
+        if _tk[_p] != 1 { _err = 14; return 14 }
+        _gb_off = _tv[_p]
+        _gb_len = _tl[_p]
+        _gb_on = 1
+        _p = _p + 1
+    }
+    // ORDER BY
+    if tok_is_kw(_p, "order") == 1 {
+        _p = _p + 1
+        if tok_is_kw(_p, "by") == 0 { _err = 11; return 11 }
+        _p = _p + 1
+        if _tk[_p] != 1 { _err = 12; return 12 }
+        _ob_name_off = _tv[_p]
+        _ob_name_len = _tl[_p]
+        _ob_col = -3
+        _p = _p + 1
+        if tok_is_kw(_p, "desc") == 1 { _ob_desc = 1; _p = _p + 1 }
+        else if tok_is_kw(_p, "asc") == 1 { _p = _p + 1 }
+    }
+    // LIMIT
+    if tok_is_kw(_p, "limit") == 1 {
+        _p = _p + 1
+        if _tk[_p] != 2 { _err = 13; return 13 }
+        _lim = _tv[_p]
+        _p = _p + 1
+    }
+    if _tk[_p] != 10 { _err = 14; return 14 }
+    return 0
+}
+
+
+// ---------- rozwiązanie nazw kolumn na indeksy ----------
+var _ncol: i64
+
+fn name_eq(off: i64, len: i64, col: i64) -> i64 {
+    n = db.schema_name(col, sys.slice_ptr(_nb[0..256]), 256)
+    if n != len { return 0 }
+    i = 0
+    loop i < len {
+        if lower(__mem_ld8(sys.slice_ptr(_txt[0..4096]) + off + i)) != lower(__mem_ld8(sys.slice_ptr(_nb[0..256]) + i)) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn resolve_col(off: i64, len: i64) -> i64 {
+    if len == 5 and lower(__mem_ld8(sys.slice_ptr(_txt[0..4096]) + off)) == 114 {
+        // "rowid"
+        r = 1
+        i = 0
+        loop i < 5 {
+            if lower(__mem_ld8(sys.slice_ptr(_txt[0..4096]) + off + i)) != lower(__mem_ld8(sys.slice_ptr("rowid") + i)) { r = 0 }
+            i = i + 1
+        }
+        if r == 1 { return -1 }
+    }
+    c = 0
+    loop c < _ncol {
+        if name_eq(off, len, c) == 1 {
+            // `id INTEGER PRIMARY KEY` to alias rowidu — traktujemy jak `rowid`,
+            // dzięki czemu działa seek po zakresie i nie ma podwójnego odczytu
+            if db.col_is_pk_alias(c) == 1 { return -1 }
+            return c
+        }
+        c = c + 1
+    }
+    return -4
+}
+
+fn resolve_all() -> i64 {
+    i = 0
+    loop i < _pj_n {
+        if _pj_col[i] == -3 { _pj_col[i] = resolve_col(_pj_name_off[i], _pj_name_len[i]) }
+        if _pj_col[i] == -4 { return -1 }
+        i = i + 1
+    }
+    i = 0
+    loop i < _wc_n {
+        _wc_col[i] = resolve_col(_wc_name_off[i], _wc_name_len[i])
+        if _wc_col[i] == -4 { return -1 }
+        i = i + 1
+    }
+    if _ob_col == -3 {
+        _ob_col = resolve_col(_ob_name_off, _ob_name_len)
+        if _ob_col == -4 { return -1 }
+    }
+    return 0
+}
+
+// ---------- porównania ----------
+var _cval_i: i64
+var _cval_f: f64
+var _cval_isint: i64
+
+// Kolumna tabeli -> pole bieżącego rekordu. Poza trybem pokrywającym to to samo;
+// w trybie pokrywającym rekord to wpis indeksu: pole 0 = kolumna klucza, rowid osobno.
+fn mcol(col: i64) -> i64 {
+    if _ix_cov == 0 { return col }
+    if col == _ix_ocol { return 0 }
+    return -1
+}
+
+fn load_col(col: i64) {
+    if _ix_cov == 1 {
+        // indeks pokrywający: rekord to wpis indeksu (pole 0 = klucz), rowid osobno
+        if col == _ix_ocol { col = 0 } else { col = -1 }
+    }
+    if col == -1 {
+        _cval_i = db.cur_rowid()
+        _cval_f = f64(_cval_i)
+        _cval_isint = 1
+        return
+    }
+    t = db.col_type(col)
+    if t == 7 { _cval_f = db.col_f64(col); _cval_i = i64(_cval_f); _cval_isint = 0 }
+    else { _cval_i = db.col_int(col); _cval_f = f64(_cval_i); _cval_isint = 1 }
+}
+
+fn cmp_i(a: i64, b: i64, op: i64) -> i64 {
+    if op == 0 { if a == b { return 1 }; return 0 }
+    if op == 1 { if a != b { return 1 }; return 0 }
+    if op == 2 { if a < b { return 1 }; return 0 }
+    if op == 3 { if a <= b { return 1 }; return 0 }
+    if op == 4 { if a > b { return 1 }; return 0 }
+    if a >= b { return 1 }
+    return 0
+}
+
+fn text_cmp(col: i64, a_off: i64, a_len: i64, t_off: i64, t_len: i64, op: i64, neg: i64) -> i64 {
+    // porownanie leksykograficzne bajt po bajcie
+    n = db.col_text(mcol(col), sys.slice_ptr(_nb[0..256]), 256)
+    m = t_len
+    if n < m { m = n }
+    i = 0
+    r = 0
+    loop i < m {
+        x = __mem_ld8(sys.slice_ptr(_nb[0..256]) + i)
+        y = __mem_ld8(sys.slice_ptr(_txt[0..4096]) + t_off + i)
+        if x != y {
+            if x < y { r = -1 } else { r = 1 }
+            break
+        }
+        i = i + 1
+    }
+    if r == 0 {
+        if n < t_len { r = -1 }
+        if n > t_len { r = 1 }
+    }
+    if neg == 1 { r = 0 - r }
+    if op == 0 { if r == 0 { return 1 }; return 0 }
+    if op == 1 { if r != 0 { return 1 }; return 0 }
+    if op == 2 { if r < 0 { return 1 }; return 0 }
+    if op == 3 { if r <= 0 { return 1 }; return 0 }
+    if op == 4 { if r > 0 { return 1 }; return 0 }
+    if r >= 0 { return 1 }
+    return 0
+}
+
+// WHERE po `rowid`/`id` (kolumna -1) pozwala zacząć skan od konkretnego rowidu
+// i przerwać go zaraz za górną granicą — zamiast czytać całą tabelę.
+fn resolve_group() {
+    _gb_col = -2
+    if _gb_on == 0 { return 0 }
+    _gb_col = resolve_col(_gb_off, _gb_len)
+    if _gb_col == -4 { return -1 }
+    if _gb_col == -1 { return -1 }      # grupowanie po rowidzie nieobsługiwane
+    return 0
+}
+
+fn rowid_range() {
+    _w_seek = -1
+    _w_stop = -1
+    k = 0
+    loop k < _wc_n {
+        if _wc_col[k] == -1 and _wc_kind[k] == 0 {
+            v = _wc_i[k]
+            op = _wc_op[k]
+            if op == 0 { if v > _w_seek { _w_seek = v }; if _w_stop < 0 or v < _w_stop { _w_stop = v } }
+            if op == 5 { if v > _w_seek { _w_seek = v } }
+            if op == 4 { if v + 1 > _w_seek { _w_seek = v + 1 } }
+            if op == 3 { if _w_stop < 0 or v < _w_stop { _w_stop = v } }
+            if op == 2 { if _w_stop < 0 or v - 1 < _w_stop { _w_stop = v - 1 } }
+        }
+        k = k + 1
+    }
+}
+
+// Plan dostępu: jeśli WHERE filtruje po pierwszej kolumnie istniejącego indeksu
+// (`=`, `>`, `>=`) i literał jest całkowity, idziemy po indeksie (kilkaset wierszy)
+// zamiast skanować całą tabelę. Pozostałe warunki i tak sprawdza row_matches().
+// Indeks opłaca się tylko, gdy pasuje mało wierszy (każdy wymaga seeku w tabeli,
+// ~5 us, versus ~55 ns na wiersz przy skanie sekwencyjnym). Robimy więc sondę:
+// przechodzimy wpisy indeksu (bez czytania tabeli) i jeśli zakres kończy się
+// w `_ix_probe` wpisach — używamy indeksu, inaczej skanujemy tabelę.
+var _ix_probe: i64
+var _probe_n: i64        // globalna, bo lokalna w pętli z `db.*` bywa niszczona (bug STRATA)
+
+fn plan_probe() -> i64 {
+    if db.idx_seek_ge(_ix_root, _ix_low) == 0 { return 1 }
+    _probe_n = 0
+    loop db.idx_next() == 1 {
+        k = db.idx_key_int()
+        if _ix_hi_on == 1 and k > _ix_high { return 1 }
+        _probe_n = _probe_n + 1
+        if _probe_n > _ix_probe { return 0 }
+    }
+    return 1
+}
+
+// Sonda dla skanu wstecz: liczy wpisy od końca indeksu w dół do dolnej granicy.
+fn plan_probe_rev() -> i64 {
+    if db.idx_open_last(_ix_root) == 0 { return 1 }
+    _probe_n = 0
+    loop db.idx_prev() == 1 {
+        k = db.idx_key_int()
+        if _ix_lo_on == 1 and k < _ix_low { return 1 }
+        _probe_n = _probe_n + 1
+        if _probe_n > _ix_probe { return 0 }
+    }
+    return 1
+}
+
+// Granice zakresu z warunków WHERE po kolumnie `col` (tylko literały całkowite).
+fn idx_bounds(col: i64) {
+    _ix_lo_on = 0
+    _ix_hi_on = 0
+    _ix_low = 0
+    _ix_high = 0
+    k = 0
+    loop k < _wc_n {
+        if _wc_col[k] == col and _wc_kind[k] == 0 {
+            v = _wc_i[k]
+            op = _wc_op[k]
+            if op == 0 {
+                _ix_low = v
+                _ix_high = v
+                _ix_lo_on = 1
+                _ix_hi_on = 1
+            }
+            if op == 5 { if _ix_lo_on == 0 or v > _ix_low { _ix_low = v; _ix_lo_on = 1 } }
+            if op == 4 { if _ix_lo_on == 0 or v + 1 > _ix_low { _ix_low = v + 1; _ix_lo_on = 1 } }
+            if op == 3 { if _ix_hi_on == 0 or v < _ix_high { _ix_high = v; _ix_hi_on = 1 } }
+            if op == 2 { if _ix_hi_on == 0 or v - 1 < _ix_high { _ix_high = v - 1; _ix_hi_on = 1 } }
+        }
+        k = k + 1
+    }
+}
+
+// Czy indeks wystarcza do policzenia zapytania? Tylko gdy każda kolumna z SELECT
+// i WHERE to kolumna indeksu albo rowid — wtedy wpis indeksu niesie wszystkie dane.
+fn plan_cover() -> i64 {
+    if _ix_ocol < 0 { return 0 }
+    i = 0
+    loop i < _pj_n {
+        c = _pj_col[i]
+        if c == -2 { return 0 }              // `*` rozwija wszystkie kolumny tabeli
+        if c >= 0 and c != _ix_ocol { return 0 }
+        i = i + 1
+    }
+    k = 0
+    loop k < _wc_n {
+        c = _wc_col[k]
+        if c >= 0 and c != _ix_ocol { return 0 }
+        if _wc_kind[k] == 2 { return 0 }     // typ niezgodny z kluczem całkowitym
+        k = k + 1
+    }
+    return 1
+}
+
+fn plan_index(tp: i64, tl: i64) -> i64 {
+    _use_idx = 0
+    _ix_rev = 0
+    _ix_ord = 0
+    _ix_cov = 0
+    _ix_ocol = -2
+    _ix_lo_on = 0
+    _ix_hi_on = 0
+    _ix_probe = 2000      // ~2000 x 5 us seeku = koszt skanu 200k wierszy
+
+    // (1) ORDER BY po kolumnie, na której jest indeks: kolejność wpisów indeksu jest
+    //     kolejnością wyniku, więc nie sortujemy i możemy przerwać na LIMIT.
+    if _gb_on == 0 and _ob_col >= 0 {
+        np = sys.slice_ptr(_txt[0..4096]) + _ob_name_off
+        ir = db.idx_root_for(tp, tl, np, _ob_name_len)
+        if ir > 0 {
+            _ix_root = ir
+            _ix_ocol = _ob_col
+            _ix_rev = _ob_desc
+            _ix_ord = 1
+            idx_bounds(_ob_col)
+            _ix_cov = plan_cover()
+            // skan wstecz startuje od końca: gdy jest górna granica, trzeba by
+            // przejść klucze ponad nią — wtedy wracamy do skanu + sortowania
+            if _ix_rev == 1 and _ix_hi_on == 1 { return 0 }
+            if _ix_cov == 1 { _use_idx = 1; return 1 }
+            if _ix_rev == 1 { _use_idx = plan_probe_rev() } else { _use_idx = plan_probe() }
+            if _use_idx == 0 { _ix_ord = 0 }
+            return _use_idx
+        }
+    }
+
+    // (2) indeks tylko jako droga do wierszy — wynik i tak przejdzie przez sortowanie
+    if _ob_col < 0 and _gb_on == 0 { return 0 }
+    k = 0
+    loop k < _wc_n {
+        if _wc_col[k] >= 0 and _wc_kind[k] == 0 {
+            op = _wc_op[k]
+            if op == 0 or op == 4 or op == 5 {
+                np = sys.slice_ptr(_txt[0..4096]) + _wc_name_off[k]
+                ir = db.idx_root_for(tp, tl, np, _wc_name_len[k])
+                if ir > 0 {
+                    _ix_root = ir
+                    _ix_ocol = _wc_col[k]
+                    idx_bounds(_wc_col[k])
+                    _use_idx = plan_probe()
+                    return _use_idx
+                }
+            }
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+fn scan_begin() -> i64 {
+    if _use_idx == 1 {
+        if _ix_rev == 1 {
+            _scan_mode = 2
+            return db.idx_open_last(_ix_root)
+        }
+        _scan_mode = 1
+        if _ix_lo_on == 1 { return db.idx_seek_ge(_ix_root, _ix_low) }
+        return db.idx_open(_ix_root)
+    }
+    _scan_mode = 0
+    return scan_start(_root)
+}
+
+// Wpis indeksu -> bieżący wiersz. W trybie pokrywającym rekord wpisu indeksu jest
+// już zdekodowany i wystarcza za rekord tabeli (żadnego seeku).
+fn idx_take() -> i64 {
+    rid = db.idx_entry_rowid()
+    if _ix_cov == 1 {
+        db.use_rec_rowid(db.cur_rec(), rid)
+        return 1
+    }
+    if db.cur_seek(_root, rid) == 0 { return 0 }
+    return db.cur_next()
+}
+
+fn scan_next() -> i64 {
+    if _scan_mode == 2 {
+        loop db.idx_prev() == 1 {
+            k = db.idx_key_int()
+            if _ix_lo_on == 1 and k < _ix_low { return 0 }
+            return idx_take()
+        }
+        return 0
+    }
+    if _scan_mode == 1 {
+        loop db.idx_next() == 1 {
+            k = db.idx_key_int()
+            if _ix_hi_on == 1 and k > _ix_high { return 0 }
+            return idx_take()
+        }
+        return 0
+    }
+    return db.cur_next()
+}
+
+fn scan_start(root: i64) -> i64 {
+    if _w_seek > 0 { return db.cur_seek(root, _w_seek) }
+    return db.cur_open(root)
+}
+
+fn scan_done() -> i64 {
+    if _scan_mode != 0 { return 0 }
+    if _w_stop >= 0 and db.cur_rowid() > _w_stop { return 1 }
+    return 0
+}
+
+fn row_matches() -> i64 {
+    k = 0
+    loop k < _wc_n {
+        c = _wc_col[k]
+        if _wc_kind[k] == 2 {
+            if text_cmp(c, 0, 0, _wc_toff[k], _wc_tlen[k], _wc_op[k], 0) == 0 { return 0 }
+        } else {
+            load_col(c)
+            if _cval_isint == 1 and _wc_kind[k] == 0 {
+                if cmp_i(_cval_i, _wc_i[k], _wc_op[k]) == 0 { return 0 }
+            } else {
+                a = _cval_f
+                b = f64(_wc_i[k])
+                if _wc_kind[k] == 1 { b = _wc_f[k] }
+                if cmp_i(0, 0, 0) == 0 { }
+                ok = 0
+                if _wc_op[k] == 0 { if a == b { ok = 1 } }
+                if _wc_op[k] == 1 { if a != b { ok = 1 } }
+                if _wc_op[k] == 2 { if a < b { ok = 1 } }
+                if _wc_op[k] == 3 { if a <= b { ok = 1 } }
+                if _wc_op[k] == 4 { if a > b { ok = 1 } }
+                if _wc_op[k] == 5 { if a >= b { ok = 1 } }
+                if ok == 0 { return 0 }
+            }
+        }
+        k = k + 1
+    }
+    return 1
+}
+
+// ---------- wypisanie wartości ----------
+fn print_cell(col: i64) {
+    if col == -1 { wi(db.cur_rowid()); return }
+    col = mcol(col)
+    if col == -1 { wi(db.cur_rowid()); return }
+    t = db.col_type(col)
+    if t == 0 and db.is_null(col) == 1 { wi(db.col_int(col)); return }
+    if t == 7 { wf6(db.col_f64(col)); return }
+    if t >= 12 and (t % 2) == 1 {
+        n = db.col_text(col, sys.slice_ptr(_nb[0..256]), 256)
+        if _quiet == 0 { sys.write(1, sys.slice_ptr(_nb[0..256]), n) }
+        return
+    }
+    wi(db.col_int(col))
+}
+
+// ---------- agregaty ----------
+var _ag_rows: i64
+
+// Agregaty w JEDNYM przebiegu tabeli. Akumulatory to tablice typowane
+// (`var a: [N]f64`), ktore dzialaja od naprawy bledu odczytu elementu f64.
+fn agg_reset_all() {
+    i = 0
+    loop i < _pj_n {
+        _ag_sumf[i] = 0.0
+        _ag_min[i] = 0.0
+        _ag_max[i] = 0.0
+        _ag_sumi[i] = 0
+        _ag_cnt[i] = 0
+        _ag_has[i] = 0
+        _ag_int[i] = 1
+        i = i + 1
+    }
+}
+
+fn agg_add_all() {
+    i = 0
+    loop i < _pj_n {
+        c = _pj_col[i]
+        if c == -1 {
+            _ag_cnt[i] = _ag_cnt[i] + 1
+        } else {
+            if db.is_null(c) == 0 {
+                load_col(c)
+                _ag_cnt[i] = _ag_cnt[i] + 1
+                if _cval_isint == 0 { _ag_int[i] = 0 }
+                _ag_sumi[i] = _ag_sumi[i] + _cval_i
+                _ag_sumf[i] = _ag_sumf[i] + _cval_f
+                if _ag_has[i] == 0 {
+                    _ag_min[i] = _cval_f
+                    _ag_max[i] = _cval_f
+                    _ag_has[i] = 1
+                } else {
+                    if _cval_f < _ag_min[i] { _ag_min[i] = _cval_f }
+                    if _cval_f > _ag_max[i] { _ag_max[i] = _cval_f }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn agg_print_one(i: i64) {
+    k = _pj_kind[i]
+    if k == 1 { wi(_ag_cnt[i]) }
+    else if k == 2 {
+        if _ag_int[i] == 1 { wi(_ag_sumi[i]) } else { wf6(_ag_sumf[i]) }
+    }
+    else if k == 3 {
+        if _ag_has[i] == 0 { wr("") } else { if _ag_int[i] == 1 { wi(i64(_ag_min[i])) } else { wf6(_ag_min[i]) } }
+    }
+    else if k == 4 {
+        if _ag_has[i] == 0 { wr("") } else { if _ag_int[i] == 1 { wi(i64(_ag_max[i])) } else { wf6(_ag_max[i]) } }
+    }
+    else {
+        if _ag_cnt[i] == 0 { wf6(0.0) } else { wf6(_ag_sumf[i] / f64(_ag_cnt[i])) }
+    }
+}
+
+fn agg_print_all() {
+    i = 0
+    loop i < _pj_n {
+        if i > 0 { wr("|") }
+        agg_print_one(i)
+        i = i + 1
+    }
+    wr("\n")
+}
+
+// wypisz jeden wiersz wyniku dla grupy: kolumna grupowa + agregaty z akumulatorów
+fn print_group(rec: i64, rowid: i64) {
+    db.use_rec_rowid(rec, rowid)
+    i = 0
+    loop i < _pj_n {
+        if i > 0 { wr("|") }
+        if _pj_kind[i] == 0 { print_cell(_pj_col[i]) } else { agg_print_one(i) }
+        i = i + 1
+    }
+    wr("\n")
+}
+
+// ---------- sortowanie (heapsort) ----------
+// Wpis ma 32 B: [0] klucz (porządek totalny f64) ALBO wskaźnik na tekst,
+// [8] długość tekstu, [16] rekord, [24] rowid. Dla TEXT porównujemy bajty
+// bezpośrednio w pliku (mmap) — to prawdziwy porządek leksykograficzny,
+// a nie skrót haszujący (jak wcześniej).
+buf _srt[8388608]        // 262144 wpisów x 32 B
+var _sn: i64
+
+fn ptr_f64(v: f64) -> i64 {
+    _f64pun[0] = v
+    return __mem_ld64(sys.slice_ptr(_f64pun[0..4]))
+}
+
+fn f64_ptr(b: i64) -> f64 {
+    __mem_st64(sys.slice_ptr(_f64pun[0..4]), b)
+    return _f64pun[0]
+}
+
+// porządek totalny IEEE-754 dla f64: dodatnie -> bits | MSB, ujemne -> ~bits
+fn key_f64(v: f64) -> i64 {
+    bits = ptr_f64(v)
+    if bits < 0 { return (-1) - bits }
+    return bits | 0x8000000000000000
+}
+
+// Klucz porządku dla wartości kolumny (grupy, sortowanie numeryczne).
+// Dla TEXT zwraca skrót FNV-1a — wystarcza do GRUPOWANIA (ten sam tekst -> ta sama
+// grupa), ale NIE jest porządkiem leksykograficznym; sortowanie po tekście idzie
+// osobną ścieżką (srt_push_txt).
+fn key_of(col: i64) -> i64 {
+    if _ix_cov == 1 { if col == _ix_ocol { col = 0 } else { return db.cur_rowid() } }
+    t = db.col_type(col)
+    if t >= 12 and (t % 2) == 1 {
+        n = db.col_text(col, sys.slice_ptr(_nb[0..512]), 512)
+        h = 1469598103934665603
+        i = 0
+        loop i < n {
+            h = (h ^ __mem_ld8(sys.slice_ptr(_nb[0..512]) + i)) * 1099511628211
+            i = i + 1
+        }
+        return h
+    }
+    load_col(col)
+    if _cval_isint == 1 { return _cval_i }
+    return key_f64(_cval_f)
+}
+
+// porównanie leksykograficzne dwóch łańcuchów w pliku
+fn txt_cmp_raw(p1: i64, l1: i64, p2: i64, l2: i64) -> i64 {
+    m = l1
+    if l2 < m { m = l2 }
+    i = 0
+    loop i < m {
+        x = __mem_ld8(p1 + i)
+        y = __mem_ld8(p2 + i)
+        if x != y { if x < y { return -1 }; return 1 }
+        i = i + 1
+    }
+    if l1 < l2 { return -1 }
+    if l1 > l2 { return 1 }
+    return 0
+}
+
+fn srt_swap(a: i64, b: i64) {
+    p = sys.slice_ptr(_srt[0..8388608])
+    ka = __mem_ld64(p + a * 32)
+    la = __mem_ld64(p + a * 32 + 8)
+    va = __mem_ld64(p + a * 32 + 16)
+    wa = __mem_ld64(p + a * 32 + 24)
+    kb = __mem_ld64(p + b * 32)
+    lb = __mem_ld64(p + b * 32 + 8)
+    vb = __mem_ld64(p + b * 32 + 16)
+    wb = __mem_ld64(p + b * 32 + 24)
+    __mem_st64(p + a * 32, kb)
+    __mem_st64(p + a * 32 + 8, lb)
+    __mem_st64(p + a * 32 + 16, vb)
+    __mem_st64(p + a * 32 + 24, wb)
+    __mem_st64(p + b * 32, ka)
+    __mem_st64(p + b * 32 + 8, la)
+    __mem_st64(p + b * 32 + 16, va)
+    __mem_st64(p + b * 32 + 24, wa)
+}
+
+fn srt_less(a: i64, b: i64) -> i64 {
+    p = sys.slice_ptr(_srt[0..8388608])
+    if _srt_txt == 1 {
+        c = txt_cmp_raw(__mem_ld64(p + a * 32), __mem_ld64(p + a * 32 + 8), __mem_ld64(p + b * 32), __mem_ld64(p + b * 32 + 8))
+        if _ob_desc == 1 { if c > 0 { return 1 }; return 0 }
+        if c < 0 { return 1 }
+        return 0
+    }
+    ka = __mem_ld64(p + a * 32)
+    kb = __mem_ld64(p + b * 32)
+    if _ob_desc == 1 { if ka > kb { return 1 }; return 0 }
+    if ka < kb { return 1 }
+    return 0
+}
+
+fn sift(start: i64, n: i64) {
+    root = start
+    loop 1 == 1 {
+        child = root * 2 + 1
+        if child >= n { break }
+        if child + 1 < n and srt_less(child, child + 1) == 1 { child = child + 1 }
+        if srt_less(root, child) == 1 { srt_swap(root, child); root = child } else { break }
+    }
+}
+
+fn sift_up(i: i64) {
+    j = i
+    loop j > 0 {
+        par = (j - 1) / 2
+        if srt_less(par, j) == 1 { srt_swap(par, j); j = par } else { break }
+    }
+}
+
+fn srt_store(i: i64, k0: i64, k1: i64, rec: i64, rowid: i64) {
+    p = sys.slice_ptr(_srt[0..8388608])
+    __mem_st64(p + i * 32, k0)
+    __mem_st64(p + i * 32 + 8, k1)
+    __mem_st64(p + i * 32 + 16, rec)
+    __mem_st64(p + i * 32 + 24, rowid)
+}
+
+fn srt_key_less(k0: i64, k1: i64, k2: i64, k3: i64) -> i64 {
+    if _srt_txt == 1 {
+        c = txt_cmp_raw(k0, k1, k2, k3)
+        if _ob_desc == 1 { if c > 0 { return 1 }; return 0 }
+        if c < 0 { return 1 }
+        return 0
+    }
+    if _ob_desc == 1 { if k0 > k2 { return 1 }; return 0 }
+    if k0 < k2 { return 1 }
+    return 0
+}
+
+// Wstawienie wiersza do kopca sortowania. Gdy znamy LIMIT, kopiec trzyma tylko
+// `_topk` NAJLEPSZYCH wpisów (korzeń = najgorszy), więc pamięć i czas nie rosną
+// z liczbą wierszy, a sortowanie na końcu dotyczy już tylko `_topk` elementów.
+fn srt_push4(k0: i64, k1: i64, rec: i64, rowid: i64) {
+    p = sys.slice_ptr(_srt[0..8388608])
+    if _topk <= 0 or _sn < _topk {
+        if _sn >= 262144 { return }
+        srt_store(_sn, k0, k1, rec, rowid)
+        sift_up(_sn)
+        _sn = _sn + 1
+        return
+    }
+    better = 0
+    if srt_key_less(k0, k1, __mem_ld64(p), __mem_ld64(p + 8)) == 1 { better = 1 }
+    if better == 1 {
+        srt_store(0, k0, k1, rec, rowid)
+        sift(0, _topk)
+    }
+}
+
+fn srt_push(key: i64, rec: i64, rowid: i64) {
+    srt_push4(key, 0, rec, rowid)
+}
+
+// Wstawienie wiersza w porządku leksykograficznym kolumny `col` (tekst z pliku).
+fn srt_push_txt(col: i64, rec: i64, rowid: i64) {
+    c = mcol(col)
+    if c == -1 {
+        srt_push4(db.cur_rowid(), 0, rec, rowid)
+        return
+    }
+    p = db.col_text_raw(c)
+    l = db.col_text_raw_len()
+    if l == 0 and db.col_type(c) != 0 {
+        // nie-tekst w kolumnie tekstowej: porządek liczbowy
+        load_col(c)
+        if _cval_isint == 1 { srt_push4(_cval_i, 0, rec, rowid) } else { srt_push4(key_f64(_cval_f), 0, rec, rowid) }
+        return
+    }
+    srt_push4(p, l, rec, rowid)
+}
+
+fn heap_sort(n: i64) {
+    start = n / 2 - 1
+    loop start >= 0 {
+        sift(start, n)
+        start = start - 1
+    }
+    e = n - 1
+    loop e > 0 {
+        srt_swap(0, e)
+        sift(0, e)
+        e = e - 1
+    }
+}
+
+// ---------- GROUP BY na tablicy mieszajacej ----------
+// Zamiast sortowac 200k kluczy (drogo) trzymamy grupy w tablicy z adresowaniem
+// otwartym: jeden przebieg, O(1) na wiersz. Stan agregatow lezy przy grupie,
+// wiec nie ma tablicy na grupa x projekcja. Maks. 4 agregaty — wiecej wraca
+// do sciezki sortujacej (wynik identyczny, tylko wolniejszy).
+var _HC: i64              // liczba slotow (ustawiana w group_hash)
+var _h_ng: i64            // ile grup juz jest
+var _h_na: i64            // ile agregatow obsluguje tablica
+var _h_amap: [16]i64      // projekcja -> numer agregatu (-1 = nie agregat)
+buf _ht[917504]           // 4096 slotow x 28 slow x 8 B: key, rec, rowid, used + 4 x 6
+
+// uklad slowa w slocie: 0=klucz 8=rekord 16=rowid 24=zajety
+// agregat j: 4+j*6 = licznik, +1 suma i64, +2 suma f64, +3 min, +4 max, +5 flaga int
+var _hbase: i64
+
+fn ht_base(slot: i64) -> i64 = _hbase + slot * 224
+
+fn h_zero(slot: i64) {
+    p = ht_base(slot)
+    k = 4
+    loop k < 28 {
+        __mem_st64(p + k * 8, 0)
+        k = k + 1
+    }
+    j = 0
+    loop j < _h_na {
+        __mem_st64(p + (4 + j * 6 + 5) * 8, 1)
+        j = j + 1
+    }
+}
+
+fn h_find(key: i64) -> i64 {
+    kk = key
+    if kk < 0 { kk = 0 - kk }
+    slot = kk % _HC
+    i = 0
+    loop i < _HC {
+        p = ht_base(slot)
+        if __mem_ld64(p + 24) == 0 { return slot }
+        if __mem_ld64(p) == key { return slot }
+        slot = slot + 1
+        if slot >= _HC { slot = 0 }
+        i = i + 1
+    }
+    return -1
+}
+
+fn h_add(slot: i64) {
+    i = 0
+    loop i < _pj_n {
+        j = _h_amap[i]
+        if j >= 0 {
+            c = _pj_col[i]
+            b = ht_base(slot) + (4 + j * 6) * 8
+            if c == -1 {
+                __mem_st64(b, __mem_ld64(b) + 1)
+            } else {
+                if db.is_null(c) == 0 {
+                    load_col(c)
+                    __mem_st64(b, __mem_ld64(b) + 1)
+                    __mem_st64(b + 8, __mem_ld64(b + 8) + _cval_i)
+                    __mem_st64(b + 16, ptr_f64(f64_ptr(__mem_ld64(b + 16)) + _cval_f))
+                    if _cval_isint == 0 { __mem_st64(b + 40, 0) }
+                    if __mem_ld64(b) == 1 {
+                        __mem_st64(b + 24, ptr_f64(_cval_f))
+                        __mem_st64(b + 32, ptr_f64(_cval_f))
+                    } else {
+                        if _cval_f < f64_ptr(__mem_ld64(b + 24)) { __mem_st64(b + 24, ptr_f64(_cval_f)) }
+                        if _cval_f > f64_ptr(__mem_ld64(b + 32)) { __mem_st64(b + 32, ptr_f64(_cval_f)) }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn h_print_one(slot: i64, i: i64) {
+    b = ht_base(slot) + (4 + _h_amap[i] * 6) * 8
+    cnt = __mem_ld64(b)
+    k = _pj_kind[i]
+    if k == 1 { wi(cnt) }
+    else if k == 2 {
+        if __mem_ld64(b + 40) == 1 { wi(__mem_ld64(b + 8)) } else { wf6(f64_ptr(__mem_ld64(b + 16))) }
+    }
+    else if k == 3 {
+        if cnt == 0 { wr("") } else { if __mem_ld64(b + 40) == 1 { wi(i64(f64_ptr(__mem_ld64(b + 24)))) } else { wf6(f64_ptr(__mem_ld64(b + 24))) } }
+    }
+    else if k == 4 {
+        if cnt == 0 { wr("") } else { if __mem_ld64(b + 40) == 1 { wi(i64(f64_ptr(__mem_ld64(b + 32)))) } else { wf6(f64_ptr(__mem_ld64(b + 32))) } }
+    }
+    else {
+        if cnt == 0 { wf6(0.0) } else { wf6(f64_ptr(__mem_ld64(b + 16)) / f64(cnt)) }
+    }
+}
+
+fn h_print_group(slot: i64) {
+    p = ht_base(slot)
+    db.use_rec_rowid(__mem_ld64(p + 8), __mem_ld64(p + 16))
+    i = 0
+    loop i < _pj_n {
+        if i > 0 { wr("|") }
+        if _h_amap[i] >= 0 { h_print_one(slot, i) } else { print_cell(_pj_col[i]) }
+        i = i + 1
+    }
+    wr("\n")
+}
+
+// 1 = wynik wypisany, 0 = trzeba uzyc sciezki sortujacej
+fn group_hash() -> i64 {
+    _hbase = sys.slice_ptr(_ht[0..917504])
+    _HC = 4096
+    _h_na = 0
+    i = 0
+    loop i < _pj_n {
+        _h_amap[i] = -1
+        if _pj_kind[i] != 0 {
+            if _h_na >= 4 { return 0 }
+            _h_amap[i] = _h_na
+            _h_na = _h_na + 1
+        }
+        i = i + 1
+    }
+    _h_ng = 0
+    slot = 0
+    loop slot < _HC {
+        __mem_st64(ht_base(slot) + 24, 0)
+        slot = slot + 1
+    }
+    rowid_range()
+    scan_begin()
+    loop scan_next() == 1 {
+        if scan_done() == 1 { break }
+        if row_matches() == 1 {
+            k = key_of(_gb_col)
+            s = h_find(k)
+            if s < 0 { return 0 }
+            p = ht_base(s)
+            if __mem_ld64(p + 24) == 0 {
+                __mem_st64(p, k)
+                __mem_st64(p + 8, db.cur_rec())
+                __mem_st64(p + 16, db.cur_rowid())
+                __mem_st64(p + 24, 1)
+                h_zero(s)
+                _h_ng = _h_ng + 1
+                if _h_ng > 2048 { return 0 }
+            }
+            h_add(s)
+        }
+    }
+    _sn = 0
+    _topk = 0
+    _srt_txt = 0
+    g = 0
+    loop g < _HC {
+        p = ht_base(g)
+        if __mem_ld64(p + 24) == 1 { srt_push(__mem_ld64(p), __mem_ld64(p + 8), __mem_ld64(p + 16)) }
+        g = g + 1
+    }
+    heap_sort(_sn)
+    pbuf = sys.slice_ptr(_srt[0..8388608])
+    r = 0
+    loop r < _sn {
+        h_print_group(h_find(__mem_ld64(pbuf + r * 32)))
+        r = r + 1
+    }
+    _res_rows = _sn
+    return 1
+}
+
+// ---------- wykonanie ----------
+var _res_rows: i64
+
+pub fn run_query(src: i64, len: i64) -> i64 {
+    _src = src
+    _srclen = len
+    lex(src, len)
+    rc = parse()
+    if rc != 0 { wr("ERR parser "); wi(rc); wr("\n"); return rc }
+    // tabela
+    tbuf = sys.slice_ptr(_txt[0..4096]) + _tname_off
+    root = db.table_p(tbuf, _tname_len)
+    if root < 0 { wr("ERR brak tabeli\n"); return 20 }
+    _ncol = db.load_schema()
+    if resolve_all() != 0 { wr("ERR nieznana kolumna\n"); return 21 }
+    _root = root
+    plan_index(tbuf, _tname_len)
+    // czy agregat?
+    isagg = 0
+    i = 0
+    loop i < _pj_n {
+        if _pj_kind[i] != 0 { isagg = 1 }
+        i = i + 1
+    }
+    need_sort = 0
+    if isagg == 0 and _ob_col >= 0 { need_sort = 1 }
+    if _ob_col == -1 { need_sort = 0 }
+    if _ix_ord == 1 { need_sort = 0 }   // indeks już daje żądaną kolejność
+
+    if _gb_on == 1 {
+        if resolve_group() != 0 { wr("ERR zla kolumna GROUP BY\n"); return 23 }
+        if isagg == 0 { wr("ERR GROUP BY bez agregatu\n"); return 24 }
+        i = 0
+        bad = 0
+        loop i < _pj_n {
+            if _pj_kind[i] == 0 and _pj_col[i] != _gb_col { bad = 1 }
+            i = i + 1
+        }
+        if bad == 1 { wr("ERR kolumna spoza GROUP BY\n"); return 25 }
+        if group_hash() == 1 { return 0 }
+        // wariant zapasowy: sortujemy po kluczu grupy i agregujemy grupa po grupie
+        _sn = 0
+        _topk = 0
+        _srt_txt = 0
+        rowid_range()
+        scan_begin()
+        loop scan_next() == 1 {
+            if scan_done() == 1 { break }
+            if row_matches() == 1 { srt_push(key_of(_gb_col), db.cur_rec(), db.cur_rowid()) }
+        }
+        heap_sort(_sn)
+        pbuf = sys.slice_ptr(_srt[0..8388608])
+        r = 0
+        have = 0
+        curkey = 0
+        frec = 0
+        frow = 0
+        ngroups = 0
+        loop r < _sn {
+            k = __mem_ld64(pbuf + r * 32)
+            if have == 0 or k != curkey {
+                if have == 1 { print_group(frec, frow); ngroups = ngroups + 1 }
+                agg_reset_all()
+                curkey = k
+                frec = __mem_ld64(pbuf + r * 32 + 16)
+                frow = __mem_ld64(pbuf + r * 32 + 24)
+                have = 1
+            }
+            db.use_rec_rowid(__mem_ld64(pbuf + r * 32 + 16), __mem_ld64(pbuf + r * 32 + 24))
+            agg_add_all()
+            r = r + 1
+        }
+        if have == 1 { print_group(frec, frow); ngroups = ngroups + 1 }
+        _res_rows = ngroups
+        return 0
+    }
+
+    if isagg == 1 {
+        // mieszanie kolumn z agregatami bez GROUP BY jest błędem
+        i = 0
+        mixed = 0
+        loop i < _pj_n {
+            if _pj_kind[i] == 0 { mixed = 1 }
+            i = i + 1
+        }
+        if mixed == 1 { wr("ERR: mieszanie kolumn z agregatami wymaga GROUP BY (nieobslugiwane)\n"); return 22 }
+        rowid_range()
+        agg_reset_all()
+        scan_begin()
+        loop scan_next() == 1 {
+            if scan_done() == 1 { break }
+            if row_matches() == 1 { agg_add_all() }
+        }
+        agg_print_all()
+        _res_rows = 1
+        return 0
+    }
+
+    // projekcja: rozwiń *
+    var cols: [16]i64
+    ncols = 0
+    i = 0
+    loop i < _pj_n {
+        if _pj_col[i] == -2 {
+            c = 0
+            loop c < _ncol {
+                cols[ncols] = c
+                ncols = ncols + 1
+                c = c + 1
+            }
+        } else {
+            cols[ncols] = _pj_col[i]
+            ncols = ncols + 1
+        }
+        i = i + 1
+    }
+
+    if need_sort == 1 {
+        _sn = 0
+        _topk = 0
+        if _lim > 0 { _topk = _lim }
+        _srt_txt = 0
+        if db.schema_type(_ob_col) == 2 { _srt_txt = 1 }
+        rowid_range()
+        scan_begin()
+        loop scan_next() == 1 {
+            if scan_done() == 1 { break }
+            if row_matches() == 1 {
+                if _srt_txt == 1 {
+                    srt_push_txt(_ob_col, db.cur_rec(), db.cur_rowid())
+                } else {
+                    srt_push4(key_of(_ob_col), 0, db.cur_rec(), db.cur_rowid())
+                }
+            }
+        }
+        heap_sort(_sn)
+        lim = _sn
+        if _lim >= 0 and _lim < lim { lim = _lim }
+        r = 0
+        loop r < lim {
+            p = sys.slice_ptr(_srt[0..8388608])
+            db.use_rec_rowid(__mem_ld64(p + r * 32 + 16), __mem_ld64(p + r * 32 + 24))
+            c = 0
+            loop c < ncols {
+                if c > 0 { wr("|") }
+                print_cell(cols[c])
+                c = c + 1
+            }
+            wr("\n")
+            r = r + 1
+        }
+        _res_rows = lim
+        return 0
+    }
+
+    // strumieniowo (kolejność rowid = naturalna)
+    printed = 0
+    rowid_range()
+    scan_begin()
+    loop scan_next() == 1 {
+        if scan_done() == 1 { break }
+        if _lim >= 0 and printed >= _lim { break }
+        if row_matches() == 1 {
+            c = 0
+            loop c < ncols {
+                if c > 0 { wr("|") }
+                print_cell(cols[c])
+                c = c + 1
+            }
+            wr("\n")
+            printed = printed + 1
+        }
+    }
+    _res_rows = printed
+    return 0
+}
+

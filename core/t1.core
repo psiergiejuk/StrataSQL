@@ -1,0 +1,153 @@
+// t1.core — Etap 1: schemat + typowany dostęp do wierszy, porównanie z sqlite3.
+import std.sys
+import std.os
+import std.time
+import db
+
+buf nb[64]
+buf ob[64]
+
+// własne wypisywanie: `print` zawsze dokłada "\n", a my budujemy linie z kilku części
+fn wr(txt: []u8) {
+    sys.write(1, sys.slice_ptr(txt), txt.len)
+}
+
+fn wi(v: i64) {
+    p = sys.slice_ptr(ob[0..64])
+    if v == 0 { __mem_st8(p, 48); sys.write(1, p, 1); return }
+    neg = 0
+    x = v
+    if x < 0 { neg = 1; x = 0 - x }
+    n = 0
+    loop x > 0 {
+        __mem_st8(p + n, 48 + (x % 10))
+        x = x / 10
+        n = n + 1
+    }
+    if neg == 1 { __mem_st8(p + n, 45); n = n + 1 }
+    // odwróć
+    i = 0
+    loop i < n / 2 {
+        a = __mem_ld8(p + i)
+        b = __mem_ld8(p + n - 1 - i)
+        __mem_st8(p + i, b)
+        __mem_st8(p + n - 1 - i, a)
+        i = i + 1
+    }
+    sys.write(1, p, n)
+}
+
+fn wf6(v: f64) {
+    x = v
+    if x < 0.0 { wr("-"); x = 0.0 - x }
+    ip = i64(x)
+    fr = i64((x - f64(ip)) * 1000000.0)
+    if fr > 999999 { fr = 999999 }
+    wi(ip)
+    wr(".")
+    d = 100000
+    loop d > 0 {
+        wi(fr / d)
+        fr = fr - (fr / d) * d
+        d = d / 10
+    }
+}
+
+fn wname(i: i64) {
+    n = db.schema_name(i, sys.slice_ptr(nb[0..64]), 64)
+    sys.write(1, sys.slice_ptr(nb[0..64]), n)
+}
+
+// sciezka do bazy: argument programu, a bez niego build/bench.db
+fn db_path() -> []u8 {
+    if os.argc() > 1 { return os.argv(1) }
+    return "build/bench.db"
+}
+path = db_path()
+rc = db.open_db(path)
+if rc != 0 { print("open_db rc={i64(rc)}"); exit(1) }
+wr("strona=")
+wi(db.page_size())
+wr(" B, stron=")
+wi(db.page_count())
+wr("\n")
+
+root = db.table("t")
+if root < 0 { print("nie ma tabeli t"); exit(1) }
+ncol = db.load_schema()
+wr("tabela t: root=")
+wi(root)
+wr(", kolumn=")
+wi(ncol)
+wr(" (z CREATE TABLE: ")
+i = 0
+loop i < ncol {
+    if i > 0 { wr(", ") }
+    wname(i)
+    i = i + 1
+}
+wr(")\n")
+
+wr("--- SELECT id, cat, val, n FROM t LIMIT 3 ---\n")
+db.cur_open(root)
+r = 0
+loop r < 3 {
+    if db.cur_next() == 0 { break }
+    wr("rowid=")
+    wi(db.cur_rowid())
+    wr(" id=")
+    wi(db.col_int(0))
+    wr(" cat=")
+    n = db.col_text(1, sys.slice_ptr(nb[0..64]), 64)
+    sys.write(1, sys.slice_ptr(nb[0..64]), n)
+    wr(" val=")
+    wf6(db.col_f64(2))
+    wr(" n=")
+    wi(db.col_int(3))
+    wr(" typy=(")
+    wi(db.col_type(0))
+    wr(",")
+    wi(db.col_type(1))
+    wr(",")
+    wi(db.col_type(2))
+    wr(",")
+    wi(db.col_type(3))
+    wr(")\n")
+    r = r + 1
+}
+
+// --- agregat: SELECT count(*), sum(val), sum(n) FROM t WHERE n > 500 ---
+best = 1000000000
+runs = 0
+rows = 0
+sumn = 0
+sumval = 0.0
+loop runs < 7 {
+    rows = 0
+    sumn = 0
+    sumval = 0.0
+    t0 = time.monotonic_ns()
+    db.cur_open(root)
+    loop db.cur_next() == 1 {
+        v = db.col_int(3)
+        if v > 500 {
+            rows = rows + 1
+            sumn = sumn + v
+            sumval = sumval + db.col_f64(2)
+        }
+    }
+    dt = time.monotonic_ns() - t0
+    if dt < best { best = dt }
+    runs = runs + 1
+}
+wr("--- agregat przez kursor (7 przebiegow) ---\n")
+wr("STRATA kursor: best ")
+wi(best / 1000)
+wr(" us | rows=")
+wi(rows)
+wr(" sum(n)=")
+wi(sumn)
+wr(" sum(val)=")
+wf6(sumval)
+wr("\n")
+exit(0)

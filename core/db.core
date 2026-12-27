@@ -1,0 +1,816 @@
+// db.core — Etap 1: czytnik plików SQLite 3 w STRATA.
+// Warstwa: nagłówek -> sqlite_master -> schemat z CREATE TABLE -> kursor po wierszach
+// -> typowany dostęp do kolumn (i64 / f64 / text). Tylko odczyt, zero zależności.
+import std.sys
+
+buf _pun[16]
+buf _names[1024]          // sklejone nazwy kolumn
+var _noff: [64]i64        // offset nazwy w _names
+var _nlen: [64]i64        // długość nazwy
+var _ncol: i64
+
+var _base: i64
+var _psize: i64
+var _npage: i64
+var _ln: i64              // wskaźnik na 16-bajtowy scratch na varinty
+
+// ---- kursor ----
+var _cs: [4096]i64        // stos stron
+var _csp: i64
+var _cpbase: i64          // baza bieżącej strony liścia
+var _cni: i64             // indeks komórki w liściu
+var _cnc: i64             // liczba komórek w liściu
+var _crec: i64            // wskaźnik na rekord bieżącego wiersza
+var _cbody: i64           // wskaźnik na ciało rekordu
+var _stype: [64]i64
+var _coff: [64]i64
+var _csize: [64]i64
+var _ncols: i64           // kolumn w bieżącym rekordzie
+var _rowid: i64
+var _schema_used: i64
+var _ispk: [64]i64
+var _ctyp: [64]i64        // typ zadeklarowany: 0=int 1=real 2=text 3=inny/brak
+var _craw_len: i64        // długość tekstu zwróconego przez col_text_raw()
+
+fn be16(p: i64) -> i64 = (__mem_ld8(p) << 8) | __mem_ld8(p + 1)
+fn be32(p: i64) -> i64 {
+    return (__mem_ld8(p) << 24) | (__mem_ld8(p + 1) << 16) | (__mem_ld8(p + 2) << 8) | __mem_ld8(p + 3)
+}
+
+fn rd_varint(p: i64) -> i64 {
+    v = 0
+    i = 0
+    loop i < 9 {
+        b = __mem_ld8(p + i)
+        if i == 8 { v = (v << 8) | b } else { v = (v << 7) | (b & 127) }
+        i = i + 1
+        if (b & 128) == 0 { break }
+    }
+    __mem_st64(_ln, i)
+    return v
+}
+
+fn ser_size(st: i64) -> i64 {
+    if st == 0 { return 0 }
+    if st == 1 { return 1 }
+    if st == 2 { return 2 }
+    if st == 3 { return 3 }
+    if st == 4 { return 4 }
+    if st == 5 { return 6 }
+    if st == 6 { return 8 }
+    if st == 7 { return 8 }
+    if st < 12 { return 0 }
+    if (st & 1) == 0 { return (st - 12) / 2 }
+    return (st - 13) / 2
+}
+
+fn rd_int(p: i64, n: i64) -> i64 {
+    v = 0
+    i = 0
+    loop i < n {
+        v = (v << 8) | __mem_ld8(p + i)
+        i = i + 1
+    }
+    if n < 8 and n > 0 {
+        if (__mem_ld8(p) & 128) != 0 { v = v | ((-1) << (n * 8)) }
+    }
+    return v
+}
+
+var _f8: [4]f64
+fn rd_f64be(p: i64) -> f64 {
+    pan = sys.slice_ptr(_f8[0..4])
+    i = 7
+    loop i >= 0 {
+        __mem_st8(pan + (7 - i), __mem_ld8(p + i))
+        i = i - 1
+    }
+    return _f8[0]
+}
+
+// ---- otwarcie bazy ----
+pub fn open_db(path: []u8) -> i64 {
+    fd = sys.open(sys.slice_ptr(path), 0, 0)
+    if fd < 0 { return -1 }
+    size = sys.lseek(fd, 0, 2)
+    if size < 512 { return -1 }
+    _base = sys.mmap(0, size, 1, 2, fd, 0)
+    if _base < 0 { return -2 }
+    _psize = be16(_base + 16)
+    if _psize == 1 { _psize = 65536 }
+    _npage = be32(_base + 28)
+    _ln = sys.slice_ptr(_pun[0..16])
+    return 0
+}
+
+pub fn page_size() -> i64 = _psize
+pub fn page_count() -> i64 = _npage
+
+fn page_base(pg: i64) -> i64 = _base + (pg - 1) * _psize
+fn header_off(pg: i64) -> i64 {
+    if pg == 1 { return 100 }
+    return 0
+}
+
+// ---- rekord: dekoduje nagłówek do tablic _stype/_coff/_csize ----
+fn decode_record(rec: i64) {
+    hlen = rd_varint(rec)
+    hp = rec + __mem_ld64(_ln)
+    body = rec + hlen
+    _cbody = body
+    off = 0
+    col = 0
+    loop hp < body and col < 64 {
+        b = __mem_ld8(hp)
+        st = 0
+        if (b & 128) == 0 { st = b; hp = hp + 1 } else {
+            st = ((b & 127) << 7) | (__mem_ld8(hp + 1) & 127)
+            hp = hp + 2
+        }
+        _stype[col] = st
+        _coff[col] = off
+        _csize[col] = ser_size(st)
+        off = off + _csize[col]
+        col = col + 1
+    }
+    _ncols = col
+}
+
+pub fn col_count() -> i64 = _ncols
+
+// 1 = kolumna jest aliasem rowidu (`id INTEGER PRIMARY KEY` — w rekordzie leży NULL)
+pub fn col_is_pk_alias(i: i64) -> i64 {
+    if i >= 0 and i < 64 { return _ispk[i] }
+    return 0
+}
+pub fn col_type(i: i64) -> i64 = _stype[i]
+
+pub fn col_int(i: i64) -> i64 {
+    st = _stype[i]
+    if st >= 1 and st <= 6 { return rd_int(_cbody + _coff[i], _csize[i]) }
+    if st == 0 and i < 64 and _ispk[i] == 1 { return _rowid }   // alias rowid
+    if st == 8 { return 0 }
+    if st == 9 { return 1 }
+    return 0
+}
+
+pub fn col_f64(i: i64) -> f64 {
+    st = _stype[i]
+    if st == 7 { return rd_f64be(_cbody + _coff[i]) }
+    return f64(col_int(i))
+}
+
+// kopiuje tekst/blob do dst (max cap), zwraca długość
+pub fn col_text(i: i64, dst: i64, cap: i64) -> i64 {
+    n = _csize[i]
+    if n > cap { n = cap }
+    p = _cbody + _coff[i]
+    k = 0
+    loop k < n {
+        __mem_st8(dst + k, __mem_ld8(p + k))
+        k = k + 1
+    }
+    return n
+}
+
+// Wskaźnik na bajty tekstu WEWNĄTRZ pliku (mmap) — bez kopiowania.
+// Działa tylko dla tekstu leżącego w rekordzie strony; długość w col_text_raw_len().
+pub fn col_text_raw(i: i64) -> i64 {
+    st = _stype[i]
+    if st >= 12 and (st % 2) == 1 {
+        _craw_len = _csize[i]
+        return _cbody + _coff[i]
+    }
+    _craw_len = 0
+    return 0
+}
+
+pub fn col_text_raw_len() -> i64 = _craw_len
+
+// typ zadeklarowany w CREATE TABLE (0=int 1=real 2=text 3=inny)
+pub fn schema_type(i: i64) -> i64 {
+    if i >= 0 and i < 64 { return _ctyp[i] }
+    return 3
+}
+
+pub fn is_null(i: i64) -> i64 {
+    if _stype[i] == 0 { return 1 }
+    return 0
+}
+
+// ---- kursor: DFS po B-tree w kolejności rosnącej (rowid) ----
+fn push_children(pb: i64, hoff: i64) {
+    ncell = be16(pb + hoff + 3)
+    cptr = pb + hoff + 12
+    rm = be32(pb + hoff + 8)
+    if rm > 0 and _csp < 4096 { _cs[_csp] = rm; _csp = _csp + 1 }
+    i = ncell - 1
+    loop i >= 0 {
+        ch = be32(pb + be16(cptr + i * 2))
+        if ch > 0 and _csp < 4096 { _cs[_csp] = ch; _csp = _csp + 1 }
+        i = i - 1
+    }
+}
+
+// ustawia _cpbase/_cnc/_cni na kolejny liść; 0 = koniec
+fn seek_leaf() -> i64 {
+    loop _csp > 0 {
+        _csp = _csp - 1
+        pg = _cs[_csp]
+        pb = page_base(pg)
+        hoff = 0
+        if pg == 1 { hoff = 100 }
+        ptype = __mem_ld8(pb + hoff)
+        if ptype == 13 {
+            _cpbase = pb
+            _cnc = be16(pb + hoff + 3)
+            _cni = 0
+            return 1
+        }
+        if ptype == 5 { push_children(pb, hoff) }
+    }
+    return 0
+}
+
+// ---- seek po rowid: pozycja kursora na pierwszym wierszu z rowid >= target ----
+// Wewnętrzna strona tabeli (0x05): komórka = (child: 4 B, key varint); klucze w poddrzewie
+// child[i] są <= key[i], a prawy potomek (offset +8) trzyma klucze większe od ostatniego.
+fn int_first_ge(pb: i64, hoff: i64, target: i64) -> i64 {
+    ncell = be16(pb + hoff + 3)
+    cptr = pb + hoff + 12
+    i = 0
+    loop i < ncell {
+        c = pb + be16(cptr + i * 2)
+        key = rd_varint(c + 4)
+        if target <= key { return i }
+        i = i + 1
+    }
+    return ncell
+}
+
+fn push_from(pb: i64, hoff: i64, ci: i64) {
+    ncell = be16(pb + hoff + 3)
+    cptr = pb + hoff + 12
+    rm = be32(pb + hoff + 8)
+    if rm > 0 and _csp < 4096 { _cs[_csp] = rm; _csp = _csp + 1 }
+    i = ncell - 1
+    loop i > ci {
+        ch = be32(pb + be16(cptr + i * 2))
+        if ch > 0 and _csp < 4096 { _cs[_csp] = ch; _csp = _csp + 1 }
+        i = i - 1
+    }
+    ch = be32(pb + be16(cptr + ci * 2))
+    if ch > 0 and _csp < 4096 { _cs[_csp] = ch; _csp = _csp + 1 }
+}
+
+fn leaf_first_ge(pb: i64, hoff: i64, target: i64) -> i64 {
+    ncell = be16(pb + hoff + 3)
+    i = 0
+    loop i < ncell {
+        cp = pb + be16(pb + hoff + 8 + i * 2)
+        plen = rd_varint(cp)
+        o1 = __mem_ld64(_ln)          # dlugosc varintu payloadu (rd_varint zapisuje ja do _ln)
+        rid = rd_varint(cp + o1)
+        if rid >= target { return i }
+        i = i + 1
+    }
+    return ncell
+}
+
+pub fn cur_seek(root: i64, target: i64) -> i64 {
+    _csp = 0
+    pg = root
+    loop 1 == 1 {
+        pb = page_base(pg)
+        hoff = 0
+        if pg == 1 { hoff = 100 }
+        ptype = __mem_ld8(pb + hoff)
+        if ptype != 5 {
+            _cpbase = pb
+            _cnc = be16(pb + hoff + 3)
+            _cni = leaf_first_ge(pb, hoff, target)
+            if _cni < _cnc { return 1 }
+            if seek_leaf() == 0 { return 0 }
+            return 1
+        }
+        ci = int_first_ge(pb, hoff, target)
+        ncell = be16(pb + hoff + 3)
+        if ci >= ncell {
+            // wszystkie klucze < target: idź prawym potomkiem
+            rm = be32(pb + hoff + 8)
+            if rm <= 0 { return 0 }
+            pg = rm
+        } else {
+            push_from(pb, hoff, ci)
+            _csp = _csp - 1
+            pg = _cs[_csp]
+        }
+    }
+    return 0
+}
+
+pub fn cur_open(root: i64) -> i64 {
+    _csp = 0
+    _cs[0] = root
+    _csp = 1
+    _cpg_hoff = 0
+    if seek_leaf() == 0 { return 0 }
+    _cni = 0
+    return 1
+}
+
+var _cpg_hoff: i64
+
+pub fn cur_next() -> i64 {
+    loop 1 == 1 {
+        if _cnc > 0 and _cni < _cnc {
+            cp = _cpbase + be16(_cpbase + _cpg_hoff_cur() + 8 + _cni * 2)
+            plen = rd_varint(cp)
+            o1 = __mem_ld64(_ln)
+            rowid = rd_varint(cp + o1)
+            o2 = o1 + __mem_ld64(_ln)
+            _crec = cp + o2
+            _rowid = rowid
+            decode_record(_crec)
+            _cni = _cni + 1
+            return 1
+        }
+        if seek_leaf() == 0 { return 0 }
+    }
+}
+
+// offset nagłówka liścia (strona 1 ma +100) — trzymane osobno, bo kursor może trafić na stronę 1
+fn _cpg_hoff_cur() -> i64 {
+    if _cpbase == _base { return 100 }
+    return 0
+}
+
+pub fn cur_rec() -> i64 = _crec
+
+pub fn use_rec(p: i64) {
+    _crec = p
+    _rowid = 0
+    decode_record(p)
+}
+
+pub fn use_rec_rowid(p: i64, rowid: i64) {
+    _crec = p
+    _rowid = rowid
+    decode_record(p)
+}
+
+pub fn cur_rowid() -> i64 {
+    return _rowid
+}
+
+
+// ---- schemat: root + nazwy kolumn z sqlite_master ----
+// porównuje tekst w rekordzie sqlite_master z nazwą
+fn text_eq(i: i64, name: []u8) -> i64 {
+    return text_eq_p(i, sys.slice_ptr(name), name.len)
+}
+
+fn text_eq_p(i: i64, np: i64, nl: i64) -> i64 {
+    n = _csize[i]
+    if n != nl { return 0 }
+    k = 0
+    loop k < n {
+        if __mem_ld8(_cbody + _coff[i] + k) != __mem_ld8(np + k) { return 0 }
+        k = k + 1
+    }
+    return 1
+}
+
+// wpisuje do _names nazwy kolumn z "CREATE TABLE x(a INTEGER, b TEXT, ...)"
+fn parse_schema(sql: i64, slen: i64) {
+    _ncol = 0
+    k = 0
+    loop k < slen {
+        if __mem_ld8(sql + k) == 40 { break }   // '('
+        k = k + 1
+    }
+    k = k + 1
+    depth = 0
+    start = k
+    loop k <= slen {
+        c = 0
+        if k < slen { c = __mem_ld8(sql + k) }
+        if c == 40 { depth = depth + 1 }
+        if c == 41 or (c == 44 and depth == 0) or k == slen {
+            a = start
+            loop a < k and __mem_ld8(sql + a) == 32 { a = a + 1 }
+            e = a
+            loop e < k and __mem_ld8(sql + e) != 32 { e = e + 1 }
+            ln = e - a
+            if ln > 0 and _ncol < 64 {
+                _ispk[_ncol] = 0
+                // typ zadeklarowany: pierwsza litera slowa po nazwie kolumny
+                _ctyp[_ncol] = 3
+                t0 = e
+                loop t0 < k and __mem_ld8(sql + t0) == 32 { t0 = t0 + 1 }
+                if t0 < k {
+                    c0 = __mem_ld8(sql + t0)
+                    c1 = 0
+                    if t0 + 1 < k { c1 = __mem_ld8(sql + t0 + 1) }
+                    if c0 >= 65 and c0 <= 90 { c0 = c0 + 32 }
+                    if c1 >= 65 and c1 <= 90 { c1 = c1 + 32 }
+                    if c0 == 116 or c0 == 99 or c0 == 118 { _ctyp[_ncol] = 2 }   // text/char/clob/varchar
+                    if c0 == 114 or c0 == 102 { _ctyp[_ncol] = 1 }               // real/float
+                    if c0 == 100 { _ctyp[_ncol] = 1 }                            // double/decimal
+                    if c0 == 105 { _ctyp[_ncol] = 0 }                            // int/integer
+                    if c0 == 98 { if c1 == 108 { _ctyp[_ncol] = 3 } else { _ctyp[_ncol] = 0 } }  // blob / bigint
+                }
+                q = e
+                loop q + 7 <= k {
+                    if __mem_ld8(sql + q) == 80 and __mem_ld8(sql + q + 1) == 82 and __mem_ld8(sql + q + 2) == 73 {
+                        if __mem_ld8(sql + q + 3) == 77 and __mem_ld8(sql + q + 4) == 65 and __mem_ld8(sql + q + 5) == 82 and __mem_ld8(sql + q + 6) == 89 {
+                            _ispk[_ncol] = 1
+                        }
+                    }
+                    q = q + 1
+                }
+                slot = 0
+                loop slot < _ncol {
+                    slot = slot + 1
+                }
+                _noff[_ncol] = _schema_used
+                _nlen[_ncol] = ln
+                i = 0
+                loop i < ln {
+                    __mem_st8(sys.slice_ptr(_names[0..1024]) + _schema_used + i, __mem_ld8(sql + a + i))
+                    i = i + 1
+                }
+                _schema_used = _schema_used + ln
+                _ncol = _ncol + 1
+            }
+            start = k + 1
+        }
+        k = k + 1
+    }
+}
+
+
+pub fn schema_cols() -> i64 = _ncol
+
+// wypisuje nazwę kolumny i na fd
+pub fn schema_name(i: i64, dst: i64, cap: i64) -> i64 {
+    n = _nlen[i]
+    if n > cap { n = cap }
+    k = 0
+    loop k < n {
+        __mem_st8(dst + k, __mem_ld8(sys.slice_ptr(_names[0..1024]) + _noff[i] + k))
+        k = k + 1
+    }
+    return n
+}
+
+// znajduje tabelę po nazwie: -1 brak; w przeciwnym razie root page (i wypełnia schemat)
+var _t_root: i64
+var _t_sql: i64
+var _t_sqllen: i64
+
+pub fn table(name: []u8) -> i64 {
+    return table_p(sys.slice_ptr(name), name.len)
+}
+
+pub fn table_p(np: i64, nl: i64) -> i64 {
+    if cur_open(1) == 0 { return -1 }
+    loop cur_next() == 1 {
+        // kolumny sqlite_master: type, name, tbl_name, rootpage, sql
+        if col_type(0) != 0 and text_eq_p(0, sys.slice_ptr("table"), 5) == 1 and text_eq_p(1, np, nl) == 1 {
+            _t_root = col_int(3)
+            _t_sql = _cbody + _coff[4]
+            _t_sqllen = _csize[4]
+            return _t_root
+        }
+    }
+    return -1
+}
+
+pub fn table_root() -> i64 = _t_root
+pub fn table_sql() -> i64 = _t_sql
+pub fn table_sql_len() -> i64 = _t_sqllen
+pub fn load_schema() -> i64 { parse_schema(_t_sql, _t_sqllen); return _ncol }
+
+// ================= INDEKSY (strony 0x02 / 0x0A) =================
+// Wpis indeksu to rekord: kolumny indeksu + rowid tabeli jako ostatnie pole.
+// UWAGA na różnicę względem tabeli: w B-drzewie INDEKSU komórki stron wnętrza
+// (0x02) są PEŁNYMI wpisami (klucz + rowid), a nie kopiami separatora — więc
+// poprawny odczyt wymaga przejścia in-order: poddrzewo(i), wpis(i), poddrzewo(i+1).
+// Kursor trzyma ramki (strona, komórka, faza): faza 0 = zejdź w lewe poddrzewo,
+// faza 1 = wyemituj wpis komórki i przejdź do następnej.
+var _ix_sp_pg: [512]i64
+var _ix_sp_ci: [512]i64
+var _ix_sp_ph: [512]i64
+var _ix_sp_n: i64
+var _ix_pb: i64
+var _ix_nc: i64
+var _ix_i: i64
+var _ix_leaf: i64
+var _ix_key_i: i64
+var _ix_key_f: f64
+var _ix_key_isint: i64
+var _ix_rowid: i64
+var _ix_cells: i64
+buf _ib[4096]
+
+pub fn ix_cells_seen() -> i64 { return _ix_cells }
+
+fn idx_page_hoff(pg: i64) -> i64 {
+    if pg == 1 { return 100 }
+    return 0
+}
+
+fn idx_cell_ptr(pb: i64, hoff: i64, i: i64, hbar: i64) -> i64 = pb + be16(pb + hoff + hbar + i * 2)
+
+fn idx_leaf_payload(pb: i64, hoff: i64, i: i64) -> i64 {
+    cp = idx_cell_ptr(pb, hoff, i, 8)
+    rd_varint(cp)
+    return cp + __mem_ld64(_ln)
+}
+
+fn idx_int_payload(pb: i64, hoff: i64, i: i64) -> i64 {
+    cp = idx_cell_ptr(pb, hoff, i, 12) + 4
+    rd_varint(cp)
+    return cp + __mem_ld64(_ln)
+}
+
+fn idx_key_at(payload: i64) {
+    hl = rd_varint(payload)
+    hlen = __mem_ld64(_ln)
+    st = rd_varint(payload + hlen)
+    _ix_key_isint = 1
+    if st == 7 {
+        _ix_key_f = rd_f64be(payload + hl)
+        _ix_key_i = i64(_ix_key_f)
+        _ix_key_isint = 0
+        return
+    }
+    _ix_key_i = rd_int(payload + hl, ser_size(st))
+    _ix_key_f = f64(_ix_key_i)
+}
+
+// rowid tabeli = ostatnie pole rekordu indeksu
+fn idx_rowid_at(payload: i64) -> i64 {
+    _crec = payload
+    decode_record(payload)
+    return col_int(_ncols - 1)
+}
+
+fn idx_push(pg: i64, ci: i64, ph: i64) {
+    if _ix_sp_n >= 512 { return }
+    _ix_sp_pg[_ix_sp_n] = pg
+    _ix_sp_ci[_ix_sp_n] = ci
+    _ix_sp_ph[_ix_sp_n] = ph
+    _ix_sp_n = _ix_sp_n + 1
+}
+
+fn idx_emit(payload: i64) -> i64 {
+    idx_key_at(payload)
+    _ix_rowid = idx_rowid_at(payload)
+    return 1
+}
+
+// Kolejny wpis indeksu (in-order, łącznie z wpisami stron wnętrza); 0 = koniec.
+pub fn idx_next() -> i64 {
+    loop 1 == 1 {
+        if _ix_leaf == 1 {
+            if _ix_i < _ix_nc {
+                pl = idx_leaf_payload(_ix_pb, idx_page_hoff_by_pb(_ix_pb), _ix_i)
+                _ix_i = _ix_i + 1
+                _ix_cells = _ix_cells + 1
+                return idx_emit(pl)
+            }
+            _ix_leaf = 0
+        }
+        if _ix_sp_n == 0 { return 0 }
+        d = _ix_sp_n - 1
+        pg = _ix_sp_pg[d]
+        ci = _ix_sp_ci[d]
+        ph = _ix_sp_ph[d]
+        pb = page_base(pg)
+        hoff = idx_page_hoff(pg)
+        t = __mem_ld8(pb + hoff)
+        nc = be16(pb + hoff + 3)
+        if t == 10 {
+            _ix_sp_n = d
+            _ix_pb = pb
+            _ix_nc = nc
+            _ix_i = 0
+            _ix_leaf = 1
+        } else {
+            if ci >= nc {
+                _ix_sp_n = d
+                rm = be32(pb + hoff + 8)
+                if rm > 0 { idx_push(rm, 0, 0) }
+            } else {
+                if ph == 0 {
+                    _ix_sp_ph[d] = 1
+                    ch = be32(idx_cell_ptr(pb, hoff, ci, 12))
+                    if ch > 0 { idx_push(ch, 0, 0) }
+                } else {
+                    _ix_sp_ci[d] = ci + 1
+                    _ix_sp_ph[d] = 0
+                    _ix_cells = _ix_cells + 1
+                    return idx_emit(idx_int_payload(pb, hoff, ci))
+                }
+            }
+        }
+    }
+    return 0
+}
+
+fn idx_page_hoff_by_pb(pb: i64) -> i64 {
+    if pb == _base { return 100 }
+    return 0
+}
+
+// dziecko nr `ci` strony wnętrza: ci == nc to wskaźnik prawej krawędzi (nagłówek +8)
+fn idx_child_at(pb: i64, hoff: i64, ci: i64, nc: i64) -> i64 {
+    if ci == nc { return be32(pb + hoff + 8) }
+    return be32(idx_cell_ptr(pb, hoff, ci, 12))
+}
+
+// Wskaźnik na rekord ostatnio wyemitowanego wpisu indeksu (do indeksu pokrywającego).
+pub fn idx_payload() -> i64 = _crec
+
+// Ustawienie kursora na OSTATNIM wpisie (skan malejąco). Ramka z ci = -2 znaczy
+// "zacznij od prawej krawędzi strony" — numer komórki znamy dopiero po jej odczytaniu.
+pub fn idx_open_last(root: i64) -> i64 {
+    _ix_sp_n = 0
+    _ix_cells = 0
+    _ix_leaf = 0
+    idx_push(root, -2, 0)
+    return 1
+}
+
+// Poprzedni wpis indeksu (in-order wstecz: poddrzewo prawe, wpis, poddrzewo lewe);
+// 0 = początek drzewa.
+pub fn idx_prev() -> i64 {
+    loop 1 == 1 {
+        if _ix_leaf == 1 {
+            if _ix_i >= 0 {
+                pl = idx_leaf_payload(_ix_pb, idx_page_hoff_by_pb(_ix_pb), _ix_i)
+                _ix_i = _ix_i - 1
+                _ix_cells = _ix_cells + 1
+                return idx_emit(pl)
+            }
+            _ix_leaf = 0
+        }
+        if _ix_sp_n == 0 { return 0 }
+        d = _ix_sp_n - 1
+        pg = _ix_sp_pg[d]
+        ph = _ix_sp_ph[d]
+        pb = page_base(pg)
+        hoff = idx_page_hoff(pg)
+        t = __mem_ld8(pb + hoff)
+        nc = be16(pb + hoff + 3)
+        ci = _ix_sp_ci[d]
+        if ci < -1 { ci = nc; _ix_sp_ci[d] = ci }
+        if t == 10 {
+            _ix_sp_n = d
+            _ix_pb = pb
+            _ix_nc = nc
+            _ix_i = nc - 1
+            _ix_leaf = 1
+        } else {
+            // Kolejność malejąca na stronie wnętrza: dziecko(nc), wpis(nc-1),
+            // dziecko(nc-1), wpis(nc-2), ..., wpis(0), dziecko(0).
+            // Faza 0 = zejdź w dziecko `ci`; faza 1 = wyemituj wpis `ci-1`.
+            if ph == 0 {
+                if ci >= 0 {
+                    _ix_sp_ph[d] = 1
+                    ch = idx_child_at(pb, hoff, ci, nc)
+                    if ch > 0 { idx_push(ch, -2, 0) }
+                } else {
+                    _ix_sp_n = d
+                }
+            } else {
+                if ci >= 1 {
+                    _ix_sp_ci[d] = ci - 1
+                    _ix_sp_ph[d] = 0
+                    _ix_cells = _ix_cells + 1
+                    return idx_emit(idx_int_payload(pb, hoff, ci - 1))
+                }
+                _ix_sp_n = d
+            }
+        }
+    }
+    return 0
+}
+
+pub fn idx_open(root: i64) -> i64 {
+    _ix_sp_n = 0
+    _ix_cells = 0
+    _ix_leaf = 0
+    idx_push(root, 0, 0)
+    return 1
+}
+
+// Ustawienie kursora na pierwszym wpisie z kluczem >= target: schodzimy po drzewie,
+// a ramki (strona, komórka, faza=1) zachowują dalszy ciąg w poprawnej kolejności.
+pub fn idx_seek_ge(root: i64, target: i64) -> i64 {
+    _ix_sp_n = 0
+    _ix_cells = 0
+    _ix_leaf = 0
+    pg = root
+    loop 1 == 1 {
+        pb = page_base(pg)
+        hoff = idx_page_hoff(pg)
+        t = __mem_ld8(pb + hoff)
+        nc = be16(pb + hoff + 3)
+        if t != 2 {
+            _ix_pb = pb
+            _ix_nc = nc
+            _ix_leaf = 1
+            _ix_i = 0
+            loop _ix_i < _ix_nc {
+                idx_key_at(idx_leaf_payload(pb, hoff, _ix_i))
+                if _ix_key_i >= target { return 1 }
+                _ix_i = _ix_i + 1
+            }
+            // cały liść < target: idź dalej normalnym kursorem
+            return idx_next()
+        }
+        ci = nc
+        i = 0
+        loop i < nc {
+            idx_key_at(idx_int_payload(pb, hoff, i))
+            if _ix_key_i >= target { ci = i; break }
+            i = i + 1
+        }
+        rm = be32(pb + hoff + 8)
+        if ci >= nc {
+            if rm <= 0 { return 0 }
+            pg = rm
+        } else {
+            idx_push(pg, ci, 1)
+            ch = be32(idx_cell_ptr(pb, hoff, ci, 12))
+            if ch <= 0 { return 0 }
+            pg = ch
+        }
+    }
+    return 0
+}
+
+pub fn idx_key_int() -> i64 {
+    return _ix_key_i
+}
+
+pub fn idx_key_f64() -> f64 {
+    return _ix_key_f
+}
+
+pub fn idx_key_isint() -> i64 {
+    return _ix_key_isint
+}
+
+pub fn idx_entry_rowid() -> i64 {
+    return _ix_rowid
+}
+
+fn lower8(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return c + 32 }
+    return c
+}
+
+fn sql_first_col_is(sp: i64, sl: i64, cs: i64, cl: i64) -> i64 {
+    i = 0
+    loop i < sl {
+        if __mem_ld8(sp + i) == 40 {
+            j = i + 1
+            loop j < sl and __mem_ld8(sp + j) == 32 { j = j + 1 }
+            k = 0
+            ok = 1
+            loop k < cl {
+                if j + k >= sl { ok = 0; break }
+                if lower8(__mem_ld8(sp + j + k)) != lower8(__mem_ld8(cs + k)) { ok = 0; break }
+                k = k + 1
+            }
+            if ok == 1 {
+                nxt = j + cl
+                if nxt >= sl { return 1 }
+                c = __mem_ld8(sp + nxt)
+                if c == 41 or c == 44 or c == 32 { return 1 }
+            }
+            return 0
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// rootpage indeksu, którego pierwsza kolumna to `cs/cl` w tabeli `ts/tl`
+pub fn idx_root_for(ts: i64, tl: i64, cs: i64, cl: i64) -> i64 {
+    mroot = 1        # sqlite_master zawsze na stronie 1
+    cur_open(mroot)
+    loop cur_next() == 1 {
+        if text_eq(0, "index") == 1 and text_eq_p(2, ts, tl) == 1 {
+            n = col_text(4, sys.slice_ptr(_ib[0..4096]), 4096)
+            if sql_first_col_is(sys.slice_ptr(_ib[0..4096]), n, cs, cl) == 1 {
+                return col_int(3)
+            }
+        }
+    }
+    return -1
+}

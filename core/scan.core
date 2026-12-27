@@ -1,0 +1,232 @@
+// STRATA — czytnik formatu pliku SQLite 3 (tylko odczyt).
+// Nagłówek -> sqlite_master -> B-tree tabeli -> varinty -> rekordy -> agregat.
+// Odpowiednik zapytania: SELECT count(*), sum(val), sum(n) FROM t WHERE n > 500
+import std.sys
+import std.time
+
+buf _pun[16]
+
+fn be16(p: i64) -> i64 = (__mem_ld8(p) << 8) | __mem_ld8(p + 1)
+
+fn be32(p: i64) -> i64 {
+    return (__mem_ld8(p) << 24) | (__mem_ld8(p + 1) << 16) | (__mem_ld8(p + 2) << 8) | __mem_ld8(p + 3)
+}
+
+// varint SQLite: do 9 bajtow, big-endian 7-bit; dlugosc zapisywana pod len_out
+fn rd_varint(p: i64, len_out: i64) -> i64 {
+    v = 0
+    i = 0
+    loop i < 9 {
+        b = __mem_ld8(p + i)
+        if i == 8 { v = (v << 8) | b } else { v = (v << 7) | (b & 127) }
+        i = i + 1
+        if (b & 128) == 0 { break }
+    }
+    __mem_st64(len_out, i)
+    return v
+}
+
+fn ser_size(st: i64) -> i64 {
+    if st == 0 { return 0 }
+    if st == 1 { return 1 }
+    if st == 2 { return 2 }
+    if st == 3 { return 3 }
+    if st == 4 { return 4 }
+    if st == 5 { return 6 }
+    if st == 6 { return 8 }
+    if st == 7 { return 8 }
+    if st < 12 { return 0 }
+    if (st & 1) == 0 { return (st - 12) / 2 }
+    return (st - 13) / 2
+}
+
+// big-endian, ze znakiem, n bajtow
+fn rd_int(p: i64, n: i64) -> i64 {
+    v = 0
+    i = 0
+    loop i < n {
+        v = (v << 8) | __mem_ld8(p + i)
+        i = i + 1
+    }
+    if n < 8 and n > 0 {
+        if (__mem_ld8(p) & 128) != 0 { v = v | ((-1) << (n * 8)) }
+    }
+    return v
+}
+
+// f64 z 8 bajtow BE: type pun przez tablice f64 (STRATA nie ma __mem_ldf64)
+var _f8: [4]f64
+
+fn rd_f64be(p: i64) -> f64 {
+    pan = sys.slice_ptr(_f8[0..4])
+    i = 7
+    loop i >= 0 {
+        __mem_st8(pan + (7 - i), __mem_ld8(p + i))
+        i = i - 1
+    }
+    return _f8[0]
+}
+
+var g_rows: i64
+var g_sumn: i64
+var g_sumval: f64
+var g_minn: i64
+var g_maxn: i64
+var g_pages: i64
+var g_leaf: i64
+
+fn agg_row(rec: i64, ln: i64) {
+    hlen = rd_varint(rec, ln)
+    hp = rec + __mem_ld64(ln)
+    body = rec + hlen
+    off = 0
+    col = 0
+    vn = 0
+    fv = 0.0
+    haven = 0
+    havev = 0
+    loop hp < body {
+        b = __mem_ld8(hp)
+        st = 0
+        if (b & 128) == 0 { st = b; hp = hp + 1 } else {
+            lo = b & 127
+            hi = __mem_ld8(hp + 1)
+            st = (lo << 7) | (hi & 127)
+            hp = hp + 2
+        }
+        n = ser_size(st)
+        if col == 2 {
+            if st == 7 { fv = rd_f64be(body + off); havev = 1 }
+        }
+        if col == 3 { vn = rd_int(body + off, n); haven = 1 }
+        off = off + n
+        col = col + 1
+    }
+    if haven == 1 and vn > 500 {
+        g_rows = g_rows + 1
+        g_sumn = g_sumn + vn
+        if havev == 1 { g_sumval = g_sumval + fv }
+        if g_rows == 1 { g_minn = vn }
+        if vn < g_minn { g_minn = vn }
+        if vn > g_maxn { g_maxn = vn }
+    }
+}
+
+fn walk(base: i64, psize: i64, root: i64, ln: i64) {
+    var stack: [2048]i64
+    sp = 0
+    stack[0] = root
+    sp = 1
+    loop sp > 0 {
+        sp = sp - 1
+        pg = stack[sp]
+        if pg <= 0 { continue }
+        pbase = base + (pg - 1) * psize
+        hoff = 0
+        if pg == 1 { hoff = 100 }
+        ptype = __mem_ld8(pbase + hoff)
+        ncell = be16(pbase + hoff + 3)
+        if ptype == 13 {
+            g_leaf = g_leaf + 1
+            cptr = pbase + hoff + 8
+            i = 0
+            loop i < ncell {
+                cp = pbase + be16(cptr + i * 2)
+                voff = rd_varint(cp, ln)
+                o1 = __mem_ld64(ln)
+                rowid = rd_varint(cp + o1, ln)
+                o2 = o1 + __mem_ld64(ln)
+                agg_row(cp + o2, ln)
+                g_pages = g_pages + 1
+                i = i + 1
+            }
+        } else if ptype == 5 {
+            cptr = pbase + hoff + 12
+            i = 0
+            loop i < ncell {
+                cp = pbase + be16(cptr + i * 2)
+                ch = be32(cp)
+                if sp < 2048 and ch > 0 { stack[sp] = ch; sp = sp + 1 }
+                g_pages = g_pages + 1
+                i = i + 1
+            }
+            rm = be32(pbase + hoff + 8)
+            if sp < 2048 and rm > 0 { stack[sp] = rm; sp = sp + 1 }
+        }
+    }
+}
+
+// root page tabeli "t" z sqlite_master (strona 1); nazwa sprawdzana po 1. bajcie ("t"=116)
+fn find_root(base: i64, ln: i64) -> i64 {
+    ncell = be16(base + 103)
+    cptr = base + 108
+    i = 0
+    loop i < ncell {
+        cp = base + be16(cptr + i * 2)
+        voff = rd_varint(cp, ln)
+        o1 = __mem_ld64(ln)
+        rowid = rd_varint(cp + o1, ln)
+        o2 = o1 + __mem_ld64(ln)
+        hlen = rd_varint(cp + o2, ln)
+        hp = cp + o2 + __mem_ld64(ln)
+        body = cp + o2 + hlen
+        off = 0
+        col = 0
+        name_ok = 0
+        rootpg = 0
+        loop hp < body {
+            b = __mem_ld8(hp)
+            st = 0
+            if (b & 128) == 0 { st = b; hp = hp + 1 } else {
+                lo = b & 127
+                hi = __mem_ld8(hp + 1)
+                st = (lo << 7) | (hi & 127)
+                hp = hp + 2
+            }
+            n = ser_size(st)
+            if col == 1 {
+                if n == 1 { if __mem_ld8(body + off) == 116 { name_ok = 1 } }
+            }
+            if col == 3 { rootpg = rd_int(body + off, n) }
+            off = off + n
+            col = col + 1
+        }
+        if name_ok == 1 and rootpg > 0 { return rootpg }
+        i = i + 1
+    }
+    return 0
+}
+
+arg = "/tmp/sq/bench.db"
+fd = sys.open(sys.slice_ptr(arg[0..arg.len]), 0, 0)
+if fd < 0 { print("open failed"); exit(1) }
+size = sys.lseek(fd, 0, 2)
+base = sys.mmap(0, size, 1, 2, fd, 0)
+if base < 0 { print("mmap failed"); exit(1) }
+psize = be16(base + 16)
+if psize == 1 { psize = 65536 }
+npage = be32(base + 28)
+ln = sys.slice_ptr(_pun[0..16])
+root = find_root(base, ln)
+print("plik={i64(size)} B, page={i64(psize)} B, stron={i64(npage)}, root(t)={i64(root)}")
+
+best = 1000000000
+runs = 0
+loop runs < 7 {
+    g_rows = 0
+    g_sumn = 0
+    g_sumval = 0.0
+    g_minn = 0
+    g_maxn = 0
+    g_pages = 0
+    g_leaf = 0
+    t0 = time.monotonic_ns()
+    walk(base, psize, root, ln)
+    dt = time.monotonic_ns() - t0
+    if dt < best { best = dt }
+    runs = runs + 1
+}
+print("STRATA: best {i64(best / 1000)} us | rows={i64(g_rows)} sum(n)={i64(g_sumn)} sum(val)={f64(g_sumval)}")
+print("stron={i64(g_pages)} lisci={i64(g_leaf)} min(n)={i64(g_minn)} max(n)={i64(g_maxn)}")
+sys.close(fd)
+exit(0)

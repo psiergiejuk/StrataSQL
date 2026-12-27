@@ -1,0 +1,66 @@
+// q.core — sterownik testów Etapu 2: te same zapytania co w sqlite3.
+import std.sys
+import std.os
+import db
+import sql
+
+fn wr(txt: []u8) {
+    sys.write(1, sys.slice_ptr(txt), txt.len)
+}
+
+fn run1(frombuf: []u8) {
+    wr("# ")
+    wr(frombuf)
+    wr("\n")
+    sql.run_query(sys.slice_ptr(frombuf), frombuf.len)
+}
+
+// sciezka do bazy: argument programu, a bez niego build/bench.db
+fn db_path() -> []u8 {
+    if os.argc() > 1 { return os.argv(1) }
+    return "build/bench.db"
+}
+path = db_path()
+rc = db.open_db(path)
+if rc != 0 { wr("open_db error\n"); exit(1) }
+
+q1 = "SELECT * FROM t LIMIT 3"
+q2 = "SELECT cat, n FROM t WHERE n > 990 ORDER BY rowid LIMIT 5"
+q3 = "SELECT count(*), sum(val), sum(n) FROM t WHERE n > 500"
+q4 = "SELECT cat, val FROM t WHERE cat = 'cat7' LIMIT 4"
+q5 = "SELECT id, n FROM t WHERE n >= 999 ORDER BY n DESC"
+q6 = "SELECT min(n), max(n), avg(n) FROM t"
+q7 = "SELECT id, cat FROM t WHERE id >= 199998"
+q8 = "SELECT cat, count(*), sum(n) FROM t WHERE n >= 995"
+q9 = "SELECT id, name FROM t WHERE id >= 199998"
+
+run1(q1[0..q1.len])
+run1(q2[0..q2.len])
+run1(q3[0..q3.len])
+run1(q4[0..q4.len])
+run1(q5[0..q5.len])
+run1(q6[0..q6.len])
+run1(q7[0..q7.len])
+run1(q8[0..q8.len])
+q10 = "SELECT id, val FROM t ORDER BY val DESC LIMIT 3"
+q11 = "SELECT cat, count(*), sum(n) FROM t WHERE n >= 995 GROUP BY cat"
+q12 = "SELECT cat, min(val), max(val) FROM t GROUP BY cat"
+run1(q9[0..q9.len])
+run1(q10[0..q10.len])
+run1(q11[0..q11.len])
+q13 = "SELECT id, cat FROM t WHERE n >= 995 ORDER BY cat"
+q14 = "SELECT id, cat FROM t WHERE n >= 998 ORDER BY cat DESC"
+q15 = "SELECT id, val FROM t ORDER BY val ASC LIMIT 3"
+run1(q12[0..q12.len])
+run1(q13[0..q13.len])
+run1(q14[0..q14.len])
+run1(q15[0..q15.len])
+q16 = "SELECT cat, n FROM t WHERE n >= 999 ORDER BY n"
+q17 = "SELECT cat, n FROM t WHERE n >= 999 ORDER BY n DESC"
+q18 = "SELECT cat, count(*), sum(n), min(n), max(n), avg(n) FROM t GROUP BY cat"
+q19 = "SELECT n, count(*), sum(val) FROM t GROUP BY n"
+run1(q16[0..q16.len])
+run1(q17[0..q17.len])
+run1(q18[0..q18.len])
+run1(q19[0..q19.len])
+exit(0)

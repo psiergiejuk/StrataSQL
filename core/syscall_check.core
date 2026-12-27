@@ -1,0 +1,69 @@
+// syscall_check.core — kontrola warstwy systemowej, której potrzebuje ZAPIS.
+// Sprawdza cztery wywołania brakujące w std.sys: pread64(17), msync(26),
+// fsync(74), fdatasync(75) — plus zapis/odczyt przez mmap z PROT_WRITE.
+// Wymaga patcha patches/strata-std-syscalls-durability-2026-12-20.patch.
+//
+//   build/syscall_check            (plik testowy w /tmp, usuwany na końcu)
+import std.sys
+import std.os
+
+buf _b[8192]          // dane do zapisu (N w BAJTACH!)
+buf _c[8192]          // dane odczytane
+var _fails: i64
+
+const_path = "/tmp/stratasql-syscall-test.bin"
+const_path_len = 31
+
+fn note(label: []u8, ok: i64) {
+    sys.write(1, sys.slice_ptr(label), label.len)
+    if ok == 1 { print("OK") } else { print("FAIL"); _fails = _fails + 1 }
+}
+
+// O_RDWR | O_CREAT | O_TRUNC = 2 | 64 | 512
+fd = sys.open(sys.slice_ptr(const_path[0..const_path_len]), 578, 420)
+if fd < 0 { print("open: blad {fd}"); exit(2) }
+
+// 1) pwrite64: 4096 bajtów wzorca
+i = 0
+loop i < 4096 {
+    __mem_st8(sys.slice_ptr(_b[0..8192]) + i, i % 251)
+    i = i + 1
+}
+w = sys.pwrite64(fd, sys.slice_ptr(_b[0..8192]), 4096, 0)
+note("pwrite64 4096 B:        ", i64(w == 4096))
+
+// 2) fsync — trwałość
+note("fsync:                  ", i64(sys.fsync(fd) == 0))
+
+// 3) pread64 — odczyt bez zmiany offsetu
+r = sys.pread64(fd, sys.slice_ptr(_c[0..8192]), 4096, 0)
+same = 1
+i = 0
+loop i < 4096 {
+    if __mem_ld8(sys.slice_ptr(_c[0..8192]) + i) != i % 251 { same = 0 }
+    i = i + 1
+}
+note("pread64 4096 B:         ", i64(r == 4096 and same == 1))
+
+// 4) ftruncate + mmap(PROT_WRITE|MAP_SHARED) + msync
+note("ftruncate do 8192 B:    ", i64(sys.ftruncate(fd, 8192) == 0))
+ad = sys.mmap(0, 8192, 3, 1, fd, 0)
+if ad < 0 { print("mmap: blad {ad}"); exit(3) }
+__mem_st8(ad + 8000, 90)          // 0x5A
+note("msync(MS_SYNC):         ", i64(sys.msync(ad, 8192, 4) == 0))
+note("fdatasync:              ", i64(sys.fdatasync(fd) == 0))
+note("munmap:                 ", i64(sys.munmap(ad, 8192) == 0))
+
+// 5) czy bajt z mmap przeżył (przez osobny odczyt, nie z mapowania)
+z = sys.pread64(fd, sys.slice_ptr(_c[0..8192]), 8, 7996)
+note("bajt z mmap = 0x5A:     ", i64(z == 8 and __mem_ld8(sys.slice_ptr(_c[0..8192]) + 4) == 90))
+
+sys.close(fd)
+sys.unlink(sys.slice_ptr(const_path[0..const_path_len]))
+
+if _fails == 0 {
+    print("OK: 8/8 — warstwa systemowa zapisu dziala")
+    exit(0)
+}
+print("BLAD: {_fails} niepowodzen")
+exit(1)

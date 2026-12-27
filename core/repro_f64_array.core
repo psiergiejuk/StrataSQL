@@ -1,0 +1,23 @@
+// Reproduktor: odczyt elementu tablicy `var a: [N]f64`.
+// Na STRATA v0.9.98 (92d1764) BEZ patcha z patches/ daje smieci — patrz docs/BUGS-STRATA.md.
+// Oczekiwane: 150, 225. Bity 1.5 sa poprawne nawet bez patcha (to wina sciezki odczytu,
+// ktora nie ustawia g_expr_is_f64).
+import std.sys
+
+var fa: [8]f64
+var ia: [8]i64
+
+fn show(label: []u8, v: i64) {
+    sys.write(1, sys.slice_ptr(label), label.len)
+    print("{v}")
+}
+
+fa[0] = 1.5
+fa[1] = 2.25
+show("fa[0]*100 (oczek. 150) = ", i64(fa[0] * 100.0))
+show("fa[1]*100 (oczek. 225) = ", i64(fa[1] * 100.0))
+show("surowe bity fa[0]      = ", __mem_ld64(sys.slice_ptr(fa[0..8])))
+show("f64_bits(fa[0])        = ", f64_bits(fa[0]))
+ia[0] = 300
+show("ia[0] (kontrola i64)   = ", ia[0])
+exit(0)

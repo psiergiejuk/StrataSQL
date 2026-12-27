@@ -1,0 +1,58 @@
+import std.sys
+import std.os
+import std.time
+import db
+import sql
+
+fn t(q: []u8, label: []u8) {
+    best = 100000000000
+    r = 0
+    loop r < 5 {
+        t0 = time.monotonic_ns()
+        sql.run_query(sys.slice_ptr(q), q.len)
+        dt = time.monotonic_ns() - t0
+        if dt < best { best = dt }
+        r = r + 1
+    }
+    sys.write(1, sys.slice_ptr(label), label.len)
+    print("|{i64(best / 1000)}")
+}
+
+// sciezka do bazy: argument programu, a bez niego build/bench.db
+fn db_path() -> []u8 {
+    if os.argc() > 1 { return os.argv(1) }
+    return "build/bench.db"
+}
+path = db_path()
+rc = db.open_db(path)
+if rc != 0 { print("open error"); exit(1) }
+db.load_schema()
+sql.set_quiet(1)
+
+q1 = "SELECT * FROM t LIMIT 3"
+q2 = "SELECT cat, n FROM t WHERE n > 990 ORDER BY rowid LIMIT 5"
+q3 = "SELECT count(*), sum(val), sum(n) FROM t WHERE n > 500"
+q4 = "SELECT cat, val FROM t WHERE cat = 'cat7' LIMIT 4"
+q5 = "SELECT id, n FROM t WHERE n >= 999 ORDER BY n DESC"
+q6 = "SELECT min(n), max(n), avg(n) FROM t"
+q7 = "SELECT id, cat FROM t WHERE id >= 199998"
+q8 = "SELECT id, val FROM t ORDER BY val DESC LIMIT 3"
+t(q1[0..q1.len], "Q1 SELECT * LIMIT 3")
+t(q2[0..q2.len], "Q2 WHERE+ORDER rowid+LIMIT 5")
+t(q3[0..q3.len], "Q3 count/sum/sum (agregaty)")
+t(q4[0..q4.len], "Q4 WHERE text=LIMIT 4")
+t(q5[0..q5.len], "Q5 ORDER BY n DESC (391 w.)")
+t(q6[0..q6.len], "Q6 min/max/avg")
+t(q7[0..q7.len], "Q7 WHERE id >= (3 w.)")
+t(q8[0..q8.len], "Q8 ORDER BY val DESC+LIMIT 3")
+q9 = "SELECT cat, count(*), sum(n) FROM t WHERE n >= 995 GROUP BY cat"
+q10 = "SELECT cat, min(val), max(val) FROM t GROUP BY cat"
+t(q9[0..q9.len], "Q9 GROUP BY cat (1206 w.)")
+t(q10[0..q10.len], "Q10 GROUP BY cat (200k w., 90 grup)")
+q11b = "SELECT id, cat FROM t WHERE n >= 995 ORDER BY cat"
+q12b = "SELECT id, cat FROM t WHERE n >= 998 ORDER BY cat DESC"
+q13b = "SELECT id, val FROM t ORDER BY val ASC LIMIT 3"
+t(q11b[0..q11b.len], "Q11 ORDER BY cat (tekst, 1206 w.)")
+t(q12b[0..q12b.len], "Q12 ORDER BY cat DESC (601 w.)")
+t(q13b[0..q13b.len], "Q13 ORDER BY val ASC LIMIT 3")
+exit(0)

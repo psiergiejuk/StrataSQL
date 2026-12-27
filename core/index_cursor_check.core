@@ -1,0 +1,57 @@
+// Kontrola kursora indeksu: pełny przebieg B-drzewa indeksu musi dać tyle wpisów,
+// ile wierszy w tabeli i zero naruszeń kolejności kluczy.
+// Uwaga: w B-drzewie INDEKSU strony wnętrza (0x02) zawierają PEŁNE wpisy, więc
+// trawersacja musi być in-order (poddrzewo, wpis, poddrzewo) — inaczej gubimy ~0,3%.
+//
+//   ./build/index_cursor_check build/bench.db
+import std.sys
+import std.os
+import db
+
+// liczniki jako GLOBALNE: lokalna zmienna w pętli `loop <call z innego modułu> == 1`
+// bywa niszczona przez kompilator (docs/BUGS-STRATA.md, punkt 2)
+var g_n: i64
+var g_bad: i64
+var g_prev: i64
+var g_rows: i64
+
+fn db_path() -> []u8 {
+    if os.argc() > 1 { return os.argv(1) }
+    return "build/bench.db"
+}
+
+fn count_index(iroot: i64) -> i64 {
+    db.idx_open(iroot)
+    g_n = 0
+    g_bad = 0
+    g_prev = 0
+    loop db.idx_next() == 1 {
+        k = db.idx_key_int()
+        if k < g_prev { g_bad = g_bad + 1 }
+        g_prev = k
+        g_n = g_n + 1
+    }
+    return g_n
+}
+
+fn count_table(root: i64) -> i64 {
+    db.cur_open(root)
+    g_rows = 0
+    loop db.cur_next() == 1 { g_rows = g_rows + 1 }
+    return g_rows
+}
+
+path = db_path()
+rc = db.open_db(path)
+if rc != 0 { print("open_db error {i64(rc)}"); exit(1) }
+db.load_schema()
+tname = "t"
+cname = "n"
+troot = db.table_p(sys.slice_ptr(tname[0..1]), 1)
+iroot = db.idx_root_for(sys.slice_ptr(tname[0..1]), 1, sys.slice_ptr(cname[0..1]), 1)
+n_idx = count_index(iroot)
+n_tab = count_table(troot)
+print("wierszy w tabeli: {n_tab}")
+print("wpisow w indeksie: {n_idx} (oczek. tyle samo) naruszen kolejnosci: {g_bad}")
+if n_idx == n_tab and g_bad == 0 { print("OK") } else { print("BLAD") }
+exit(0)
