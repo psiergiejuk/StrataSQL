@@ -277,3 +277,231 @@ Zmiany w naszym repo:
 `make` nie wie, że zmieniła się ścieżka kompilatora (`STRATA=…`) — trzeba `rm -f build/*` przy
 zmianie toolchainu, inaczej testuje się stare binarki. Do CI to nie trafia (świeży katalog),
 ale przy ręcznej weryfikacji pushów jest to pułapka numer jeden.
+
+---
+
+## 2026-12-20 — etap 5.0: enkoder strony (`core/pgtest.core`)
+
+Cel: przepisać **każdą** stronę drzewa w formie kanonicznej i sprawdzić, że `sqlite3`
+czyta plik bez różnicy. To test samego enkodera, bez żadnej logiki SQL.
+
+Forma kanoniczna: komórki upakowane od końca strony w kolejności tablicy wskaźników
+(komórka 0 najniżej), `content_start` = adres komórki 0, `fragmented_free_bytes` = 0,
+wskaźnik listy wolnych bloków = 0, wolny obszar wyzerowany. Kolejność komórek, klucze
+i rowidy nietknięte — zmienia się wyłącznie układ bajtów.
+
+| miara | wynik |
+|---|---|
+| stron przepisanych | 1847 (1263 liści tabeli, 4 węzły, 576 liści indeksu, 4 węzły) |
+| komórek przeniesionych | 401 264 |
+| odzyskane bajty (dziury + bloki wolne) | 113 967 |
+| `PRAGMA integrity_check` po przepisaniu | ok |
+| `.dump` sha256: oryginał vs kopia | identyczny (`fcc4949df5b5feef…`) |
+| różnych bajtów w pliku | 6 740 909 z 7 565 312 (to nie jest kopia 1:1) |
+| idempotencja: `pgtest(canon)` | plik identyczny — forma jest punktem stałym |
+| `sqlite3` zapisuje do przepisanego pliku | integrity_check ok po INSERT/UPDATE/DELETE |
+| czas (best-of-5, `taskset -c 0`) | **35,1 ms** = 52 693 stron/s = 216 MB/s |
+
+Odbiór automatem: `make check-page` → 7 kontroli (`tools/check_page.py`).
+
+### Lekcja (5.0): pole `h+1` to wskaźnik listy wolnych bloków
+
+Po upakowaniu komórek zostawiłem w nagłówku stare `first freeblock offset`.
+`sqlite3` szedł po tym łańcuchu w środek moich komórek i zgłaszał
+`free space corruption` na 4 stronach oraz kaskadę `never used` na setkach stron.
+Objaw mylący: `.dump` był **identyczny**, bo dane były nietknięte — psuł się tylko
+rachunek wolnego miejsca. Wniosek: przy każdej zmianie układu strony trzeba jawnie
+wyzerować `h+1..h+2`, a nie tylko `content_start` i `fragmented`.
+
+## 2026-12-20 — etap 5.1: dziennik rollback, atomowy commit, odtwarzanie po awarii
+
+`core/wr.core` + `core/wr_check.core`. Format dziennika to **format SQLite** (pager.c),
+nie własny — dzięki temu po awarii plik potrafi odtworzyć zarówno nasz kod, jak i `sqlite3`.
+
+```
+nagłówek 28 B: magic d8 d5 05 f9 20 a1 63 d7 | nRec | cksumInit | dbSize | sectorSize | pageSize
+               + zera do granicy sektora (512 B)
+rekord:        pageNo(4) | obraz strony(pageSize) | suma(4)
+suma:          cksumInit + suma bajtów strony co 200 B od końca
+```
+
+Kolejność trwałości: `begin` → nagłówek + `fsync`; `prep(pg)` → obraz strony do dziennika;
+`sync_journal()` → `fsync` **przed** pierwszą zmianą bazy; `commit` → `msync`+`fsync` danych,
+licznik zmian +1 (i `version-valid-for`), `fsync`, usunięcie dziennika; `rollback` → odtworzenie
+stron, `fsync`, usunięcie dziennika.
+
+### Odbiór (`make check-tx` → `tools/check_tx.py`, 15 kontroli, 7 scenariuszy)
+
+| # | scenariusz | wynik |
+|---|---|---|
+| 1 | rollback po zmianie 5 stron | plik **bajt w bajt** jak przed transakcją, dziennik usunięty |
+| 2 | commit | licznik zmian 4 → 5, `integrity_check` ok, `.dump` bez zmian, dziennik usunięty |
+| 3 | awaria (nasz proces, `exit(9)`) → **sqlite3** | sqlite3 rozpoznał nasz dziennik jako gorący i wycofał transakcję; plik bajt w bajt jak oryginał |
+| 4 | ta sama awaria → **nasz** `recover()` | 5 stron odtworzonych, plik identyczny |
+| 5 | transakcja **sqlite3** zabita `os._exit(9)` (dziennik 5,25 MB, 1279 rekordów) → nasz `recover()` | **1260 stron** odtworzonych, plik identyczny |
+| 6 | podarta strona: po awarii nadpisuję w bazie stronę z dziennika śmieciami | dziennik ją wraca, plik identyczny |
+| 7 | ucięty dziennik (ostatni rekord niepełny) | odtwarza 4 z 5 stron, `integrity_check` ok |
+
+### Lekcja (5.1): dziennik SQLite ma segmenty i dopełnienie do sektora
+
+Pierwsza wersja odtwarzania szła rekordami od offsetu 512 i zatrzymała się po **15 rekordach**
+z 1279. Powód: SQLite co jakiś czas wstawia w środek dziennika **nowy nagłówek segmentu**
+(świeże `cksumInit`, nowy rozmiar sektora), a przed nim **dopełnia plik zerami do granicy
+sektora**. Rekord o numerze strony 0 to właśnie to dopełnienie — parser musi je rozpoznać,
+przeskoczyć do granicy sektora i sprawdzić magic. Dopiero wtedy wychodzi 1260 stron i plik
+identyczny z oryginałem.
+
+**Druga lekcja:** test „w drugą stronę" (sqlite3 ginie, ja odtwarzam) jest mocniejszy niż
+mój własny crash-test. Mój dziennik miał 5 rekordów i mieścił się w jednym segmencie —
+błędu segmentów nie było na nim widać wcale.
+
+### Czego jeszcze nie ma (świadomie, przed 5.2)
+
+- **blokad pliku** (`fcntl`/`F_SETLK`: SHARED/RESERVED/EXCLUSIVE) — bez tego równoległy
+  `sqlite3` może wejść w naszą transakcję; to pierwszy punkt etapu 5.2,
+- `nRec` w nagłówku zawsze `0xffffffff` (nie znamy liczby rekordów z góry) — legalne,
+  tak robi SQLite, gdy dziennik rośnie,
+- brak `fdatasync` jako opcji i brak `PRAGMA synchronous` — zawsze pełny `fsync`,
+- limit 8192 stron na transakcję (`_plist`), po przekroczeniu `prep()` zwraca błąd.
+
+---
+
+## 2026-12-20 — etap 5.2: `INSERT` (podziały stron, nowy korzeń, indeks)
+
+`core/bt.core` + `core/ins_check.core`. Zapis wierszy do tabeli `t` **i** do indeksu `idx_n`
+w jednej transakcji, z blokadą pliku, dziennikiem i buforem stron.
+
+### Architektura (dlaczego tak)
+
+| element | rozwiązanie |
+|---|---|
+| zmiany stron | **bufor stron w pamięci** (arena 8192 stron, mmap anonimowy) — do pliku trafia dopiero `flush()` |
+| dziennik | jedno `fsync` na transakcję, po wszystkich `prep()`, **przed** pierwszym zapisem strony |
+| wstawianie do liścia | ścieżka szybka **w miejscu** (komórka pod `content_start`, przesuw tablicy wskaźników); przebudowa strony tylko gdy brak miejsca |
+| podział liścia tabeli | separator = klucz ostatniej komórki lewej, **kopiowany** (komórka zostaje w liściu) |
+| podział węzła / indeksu | komórka `k+1` **promowana** do rodzica i usuwana z dzieci |
+| nowy korzeń | zawartość na dwie świeże strony, korzeń staje się węzłem z jednym separatorem (2 dzieci) |
+| alokacja | nowa strona na końcu pliku + `ftruncate` + ponowne `mmap`; `page_count` w nagłówku |
+| blokady | `fcntl` F_SETLK: `F_WRLCK` na całym pliku (obejmuje `PENDING_BYTE` SQLite) |
+
+### Odbiór (`make check-ins`, 12 kontroli)
+
+| kontrola | wynik |
+|---|---|
+| 5000 wierszy w jednej transakcji | `integrity_check` **ok** |
+| `count` / `sum(n)` / `count(cat='cat21')` | 205 000 / 102 707 395 / 2 278 — zgodne z oczekiwanymi |
+| każdy z 5000 wierszy co do wartości (`cat`, `val`, `n`) | 0 niezgodnych |
+| plan zapytania | `SEARCH t USING COVERING INDEX idx_n (n=?)` |
+| rozmiar pliku | 2074 stron × 4096 B = rozmiar pliku |
+| czytnik z etapów 1–4 na zmodyfikowanej bazie | 18/18 zapytań zgodnych z `sqlite3` |
+| awaria między `flush` a `commit` → **sqlite3** | wycofał transakcję, plik **bajt w bajt** jak oryginał |
+| ta sama awaria → **nasz** `recover()` | 583 strony odtworzone, plik identyczny |
+| dwie transakcje obok siebie (1000 + 1000) | 202 000 wierszy, `integrity_check` ok |
+
+### Czasy (best-of-3, `taskset -c 0`, 5000 wierszy w jednej transakcji)
+
+| | czas | na wiersz |
+|---|---|---|
+| StrataSQL | **156 ms** | 31 µs |
+| `sqlite3` CLI (ten sam skrypt SQL) | **32–39 ms** (3 przebiegi: 38,8 / 41,2 / 32) | 6–8 µs |
+| stosunek | **4–5×** | |
+
+Baseline przez Pythona (`con.execute` w pętli) daje 48 ms — dokłada ~10 µs na wywołanie,
+dlatego w odbiorze mierzę CLI. Pierwsza wersja `INSERT` miała 420 ms; zeszło do 156 ms po
+wprowadzeniu bufora stron i wstawiania w miejscu (przebudowa całej strony na każdy wiersz
+to była główna kosztowna rzecz).
+
+### Lekcje (5.2)
+
+1. **Kolumna `INTEGER PRIMARY KEY` nie ma własnych bajtów w rekordzie** — SQLite wpisuje
+   w jej miejscu serial type 0 (NULL), a wartość trzyma w kluczu. Bez tego `sqlite3` czyta
+   kolumny przesunięte o jeden (`cat` pokazywał `val`).
+2. **`_f8[0] = v` dla `f64` to cichy no-op** w STRATA — nowy BUG #3 z reproduktorem
+   `core/repro_buf_f64.core`; obejście: bity IEEE liczone arytmetycznie.
+3. **Odtwarzanie dziennika nie może się zatrzymywać na stronach nowych.** `INSERT` alokuje
+   strony o numerach większych niż rozmiar bazy sprzed transakcji; `replay_from` przerywał
+   na pierwszym takim rekordzie i odtwarzał 4 strony z 582. Teraz takie rekordy są pomijane,
+   a nadmiar pliku przycina `truncate_to`.
+4. **`grow()` musi journalować stronę 1.** Bez tego po odtworzeniu `sqlite3` widzi
+   `page_count` większy niż plik → „database disk image is malformed". Nasz `recover()`
+   tego nie ujawniał, bo sam poprawiał nagłówek po odtworzeniu.
+5. **`tools/check.py` miał błąd utajony od etapu 2:** uruchamiał `build/q` bez ścieżki bazy,
+   więc przy `--db` porównywał sqlite3 na jednym pliku z czytnikiem na drugim. Wyszedł
+   dopiero teraz, gdy baza po `INSERT` różni się od `bench.db`.
+6. Przy podziale **węzła tabeli** separator to *klucz* promowanej komórki; przy podziale
+   **indeksu** — cały jej payload. Pomylenie tych dwóch dawało „Rowid out of order" do-
+   piero po ~100 wstawieniach (pierwszy podział węzła).
+
+### Znane ograniczenia (do 5.3)
+
+- brak freelisty: nowe strony zawsze z końca pliku, usunięte strony nie wracają do obiegu,
+- limit bufora 8192 stron na transakcję (~32 MB),
+- `DELETE`/`UPDATE` jeszcze nie ma — więc baza rośnie, ale nie maleje,
+- 4× wolniej niż `sqlite3`; następny krok to kursor zamiast ponownego zejścia od korzenia
+  i szybsze porównywanie kluczy indeksu.
+
+---
+
+## 2026-12-20 — etap 5.3: `DELETE`, `UPDATE`, freelist
+
+Trzy rzeczy naraz, bo są ze sobą splecione: usuwanie komórek, podmiana wiersza
+i odzyskiwanie stron do ponownego użycia.
+
+### Co doszło
+
+| element | rozwiązanie |
+|---|---|
+| `DELETE` wiersza | usunięcie komórki z liścia + usunięcie wpisu z `idx_n` |
+| usuwanie w miejscu | obszar treści przesuwany o długość komórki, wskaźniki poniżej poprawiane — **bez** przebudowy strony |
+| separatory | naprawiane **tylko** gdy znika klucz maksymalny strony (tylko on jest kluczem w rodzicu) |
+| klucze promowane w indeksie | usunięcie klucza z węzła = zamiana na **następcę** (najmniejszy klucz prawego poddrzewa) i usunięcie następcy z liścia |
+| puste strony | odczepiane od rodzica (w górę, rekurencyjnie) i zwracane do freelisty |
+| `UPDATE` | usuń + wstaw z tym samym rowid; indeks ruszany tylko gdy zmienia się `n` |
+| freelist | format SQLite: nagłówek +32 (pień), +36 (liczba wolnych), pień: 4 B następny + 4 B liczba liści + tablica numerów |
+| alokacja | najpierw z freelisty, dopiero potem z końca pliku |
+| unikalność | `INSERT` odrzuca istniejący rowid (`-50`) i istniejący klucz indeksu (`-51`) |
+
+### Odbiór (`make check-del`, 15 kontroli)
+
+| kontrola | wynik |
+|---|---|
+| INSERT 5000 → DELETE 5000 | `count` 200 000, `sum(val)` **99986894.7554086**, `sum(n)` **100204895** — identyczne z oryginałem |
+| `integrity_check` po DELETE | ok |
+| freelist po DELETE | **62 strony** wolne |
+| drugi INSERT 1000 po DELETE | `page_count` **2074 → 2074** (strony z odzysku), wolnych 62 → 50 |
+| `UPDATE` 1000 wierszy (`val` + indeksowane `n`) | wartości zgodne, `integrity_check` ok, **0** starych wpisów w indeksie, indeks widzi nowe (`n=501` → 227 wierszy) |
+| czytnik z etapów 1–4 na bazie po DML | 18/18 zapytań zgodnych z `sqlite3` |
+| DELETE nieistniejącego wiersza | błąd, baza bez zmian (`sha256` identyczny) |
+| awaria między `flush` a `commit` przy DELETE | dziennik 2,6 MB; `sqlite3` i nasz `recover()` przywracają stan **bajt w bajt** |
+
+### Czasy (best-of-3, `taskset -c 0`, vs `sqlite3` CLI na tych samych danych)
+
+| operacja | przed optymalizacjami | po | `sqlite3` | stosunek |
+|---|---|---|---|---|
+| INSERT 5000 | 156 ms | **46 ms** (9 µs/wiersz) | 33 ms | **1,4×** |
+| DELETE 5000 | 271 ms | **41 ms** | 14 ms | **3,1×** |
+| UPDATE 1000 (val + `n`) | 100 ms | **25 ms** | 13 ms | **1,9×** |
+
+Dwie zmiany dały prawie cały zysk: **usuwanie w miejscu** (271 → 36 ms, 7×) i **wyszukiwanie
+binarne pozycji w stronie** zamiast liniowego skanu (INSERT 156 → 69 ms).
+
+### Lekcje (5.3)
+
+1. **Przebudowa strony przy każdej operacji to zabójca wydajności.** Liść indeksu ma do 420
+   komórek; kopiowanie ich w `a_load` i ponownie w `a_write` przy każdym wierszu to była
+   najdroższa rzecz w `DELETE`. Usuwanie w miejscu = jedno przesunięcie obszaru treści.
+2. **Strony są posortowane — trzeba z tego korzystać.** Wyszukiwanie binarne w liściu
+   i węźle dało 2,3× na `INSERT` i było warunkiem sensownego `DELETE`.
+3. **Separatory naprawia się tylko przy kluczu maksymalnym.** Usunięcie klucza ze środka
+   strony nie zmienia niczego w rodzicu; sprawdzanie tego za każdym razem to zbyteczna
+   praca (i dodatkowe zejścia po drzewie).
+4. **W indeksie klucz może żyć w węźle, nie w liściu** (jest tam promowany). Usunięcie
+   takiego klucza wymaga zamiany na następcę — inaczej zostaje klucz-widmo albo duplikat
+   i `integrity_check` zgłasza niezgodną liczbę wpisów.
+5. **`INSERT` bez kontroli duplikatu rowid cicho psuł drzewo.** Wyszło przypadkiem, gdy
+   w teście dwa razy wstawiłem wiersze z tymi samymi id (myślałem, że test jest zły —
+   był zły *i* kod). Teraz duplikat kończy się błędem, jak w `sqlite3`.
+6. **Test awarii przez `kill` po X ms przestaje być deterministyczny, gdy kod przyśpieszy.**
+   Po optymalizacji transakcja DELETE kończyła się przed `kill` i test „przechodził"
+   przypadkiem. Tryb `crash` musi być w programie (`delcrash`, `crash` w `ins_check`),
+   nie w skrypcie.

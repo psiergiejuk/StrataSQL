@@ -1,0 +1,198 @@
+// wr_check.core — odbiór etapu 5.1: dziennik, atomowy commit, odtworzenie po awarii.
+//
+//   build/wr_check rollback <baza>   begin -> 5 stron do dziennika -> zmiana -> rollback
+//                                    (plik po powrocie ma być bajt w bajt jak przed)
+//   build/wr_check commit   <baza>   to samo, ale commit (licznik zmian +1, dziennik usunięty)
+//   build/wr_check crash    <baza>   zmiana + exit(9) bez sprzątania: dziennik zostaje
+//                                    „gorący" — ma go odtworzyć sqlite3 albo nasz recover
+//   build/wr_check recover  <baza>   open_rw + recover() + close (po crashu)
+//
+// Zmieniam wyłącznie nieużywany obszar strony (między tablicą wskaźników a treścią),
+// więc po rollbacku plik musi być identyczny, a po commicie treść bazy niezmieniona.
+import std.sys
+import std.os
+import wr
+
+var _picked: [8]i64
+var _npicked: i64
+
+fn be16(p: i64) -> i64 = (__mem_ld8(p) << 8) | __mem_ld8(p + 1)
+
+fn wr_txt(txt: []u8) {
+    sys.write(1, sys.slice_ptr(txt), txt.len)
+}
+
+// znajdź n liści tabeli, które mają co najmniej 8 bajtów wolnego obszaru
+fn pick_pages(n: i64) -> i64 {
+    b = wr.base()
+    ps = wr.page_size()
+    np = wr.page_count()
+    pg = 2
+    loop pg <= np {
+        p = b + (pg - 1) * ps
+        if __mem_ld8(p) == 13 {                       // 0x0d: liść tabeli
+            nc = be16(p + 3)
+            cs = be16(p + 5)
+            if cs == 0 { cs = 65536 }
+            a0 = 8 + 2 * nc
+            if cs - a0 >= 8 {
+                if _npicked < n {
+                    _picked[_npicked] = pg
+                    _npicked = _npicked + 1
+                }
+            }
+        }
+        if _npicked >= n { return _npicked }
+        pg = pg + 1
+    }
+    return _npicked
+}
+
+// wpisz wzorzec 0xAA w wolny obszar strony (dane komórek nietknięte)
+fn scribble(pg: i64) {
+    b = wr.base()
+    ps = wr.page_size()
+    p = b + (pg - 1) * ps
+    nc = be16(p + 3)
+    a0 = 8 + 2 * nc
+    i = 0
+    loop i < 8 {
+        __mem_st8(p + a0 + i, 170)
+        i = i + 1
+    }
+}
+
+fn chg_counter() -> i64 {
+    p = wr.base() + 24
+    return (__mem_ld8(p) << 24) | (__mem_ld8(p + 1) << 16) | (__mem_ld8(p + 2) << 8) | __mem_ld8(p + 3)
+}
+
+buf _ts[16]              // timespec dla nanosleep
+
+mode = os.argv(1)
+path = os.argv(2)
+
+rc = wr.open_rw(path)
+if rc != 0 {
+    wr_txt("wr_check: open_rw blad ")
+    print(rc)
+    wr_txt("\n")
+    exit(2)
+}
+
+// tryb: sprawdz/wstrzymaj blokade (do testu wykluczania z sqlite3)
+if mode == "locktry" {
+    r = wr.lock_write()
+    if r == 0 {
+        wr_txt("locktry: blokada wzieta (exit 0)\n")
+        wr.unlock()
+        wr.close_db()
+        exit(0)
+    }
+    wr_txt("locktry: blokada odrzucona (exit 1)\n")
+    wr.close_db()
+    exit(1)
+}
+
+if mode == "lockhold" {
+    ms = 1000
+    if os.argc() > 3 { ms = 1500 }
+    r = wr.lock_write()
+    if r != 0 { wr_txt("lockhold: nie udalo sie wziac blokady\n"); exit(1) }
+    wr_txt("LOCKED\n")
+    t = sys.slice_ptr(_ts[0..16])
+    __mem_st64(t, ms / 1000)
+    __mem_st64(t + 8, (ms % 1000) * 1000000)
+    sys.nanosleep(t, 0)
+    wr.unlock()
+    wr_txt("UNLOCKED\n")
+    wr.close_db()
+    exit(0)
+}
+
+if mode == "recover" {
+    n = wr.recover()
+    wr.close_db()
+    wr_txt("recover: odtworzonych stron = ")
+    print(n)
+    wr_txt("\n")
+    exit(0)
+}
+
+before = chg_counter()
+np = pick_pages(5)
+wr_txt("stron do dziennika: ")
+print(np)
+wr_txt("  licznik zmian przed: ")
+print(before)
+wr_txt("\n")
+
+rc = wr.begin()
+if rc != 0 {
+    wr_txt("begin blad ")
+    print(rc)
+    wr_txt("\n")
+    exit(3)
+}
+
+i = 0
+loop i < np {
+    r = wr.prep(_picked[i])
+    if r != 0 {
+        wr_txt("prep blad ")
+        print(r)
+        wr_txt("\n")
+        exit(4)
+    }
+    i = i + 1
+}
+
+// dziennik musi być na dysku ZANIM zmienimy bazy
+s = wr.sync_journal()
+if s != 0 { wr_txt("sync_journal blad\n"); exit(5) }
+
+i = 0
+loop i < np {
+    scribble(_picked[i])
+    i = i + 1
+}
+
+nd = wr.dirty_pages()
+
+if mode == "crash" {
+    wr_txt("crash: ")
+    print(nd)
+    wr_txt(" stron zmienionych, dziennik zostawiony, wychodzę kodem 9\n")
+    exit(9)
+}
+
+if mode == "rollback" {
+    n = wr.rollback()
+    after = chg_counter()
+    wr.close_db()
+    wr_txt("rollback: stron w dzienniku = ")
+    print(nd)
+    wr_txt(", odtworzonych = ")
+    print(n)
+    wr_txt(", licznik zmian po = ")
+    print(after)
+    wr_txt("\n")
+    exit(0)
+}
+
+if mode == "commit" {
+    rc = wr.commit()
+    after = chg_counter()
+    wr.close_db()
+    wr_txt("commit: stron w dzienniku = ")
+    print(nd)
+    wr_txt(", kod = ")
+    print(rc)
+    wr_txt(", licznik zmian po = ")
+    print(after)
+    wr_txt("\n")
+    exit(0)
+}
+
+wr_txt("nieznany tryb\n")
+exit(2)

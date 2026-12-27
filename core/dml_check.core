@@ -1,0 +1,169 @@
+// dml_check.core — odbiór etapu 5.3: DELETE, UPDATE, freelist.
+//
+//   build/dml_check <baza> del <pierwszy_id> <ile>
+//   build/dml_check <baza> upd <pierwszy_id> <ile> <nowa_podstawa_n>
+//   build/dml_check <baza> count
+//
+// Wszystko w jednej transakcji: blokada pliku, dziennik, bufor stron, commit na końcu.
+import std.sys
+import std.os
+import wr
+import bt
+
+var _root_t: i64
+var _root_i: i64
+var _fails: i64
+
+buf _nm[16]
+
+fn wr_txt(txt: []u8) {
+    sys.write(1, sys.slice_ptr(txt), txt.len)
+}
+
+fn parse_int(s: []u8) -> i64 {
+    v = 0
+    i = 0
+    loop i < s.len {
+        c = __mem_ld8(sys.slice_ptr(s) + i)
+        if c >= 48 {
+            if c <= 57 { v = v * 10 + (c - 48) }
+        }
+        i = i + 1
+    }
+    return v
+}
+
+fn pow10(e: i64) -> i64 {
+    r = 1
+    i = 0
+    loop i < e {
+        r = r * 10
+        i = i + 1
+    }
+    return r
+}
+
+fn cat_name(k: i64, dst: i64) -> i64 {
+    __mem_st8(dst, 99)
+    __mem_st8(dst + 1, 97)
+    __mem_st8(dst + 2, 116)
+    v = k
+    if v < 0 { v = 0 }
+    d = 1
+    t = v
+    loop t >= 10 {
+        d = d + 1
+        t = t / 10
+    }
+    i = 0
+    loop i < d {
+        __mem_st8(dst + 3 + i, 48 + ((v / pow10(d - 1 - i)) % 10))
+        i = i + 1
+    }
+    return 3 + d
+}
+
+path = os.argv(1)
+mode = os.argv(2)
+a1 = 0
+a2 = 0
+a3 = 0
+if os.argc() > 3 { a1 = parse_int(os.argv(3)) }
+if os.argc() > 4 { a2 = parse_int(os.argv(4)) }
+if os.argc() > 5 { a3 = parse_int(os.argv(5)) }
+
+rc = wr.open_rw(path)
+if rc != 0 { wr_txt("open_rw blad\n"); exit(2) }
+n = wr.recover()
+if n != 0 {
+    wr_txt("uwaga: odtworzono ")
+    print(n)
+    wr_txt(" stron z dziennika\n")
+}
+bt.init()
+
+_root_t = bt.schema_root("t")
+_root_i = bt.schema_root("idx_n")
+if _root_t < 1 or _root_i < 1 { wr_txt("brak korzeni w schemacie\n"); exit(2) }
+
+if mode == "count" {
+    fl = bt.freelist_count()
+    wr_txt("wolnych stron w liscie: ")
+    print(fl)
+    wr_txt("\n")
+    exit(0)
+}
+
+if wr.lock_write() != 0 { wr_txt("blokada nie wyszla\n"); exit(3) }
+if wr.begin() != 0 { wr_txt("begin blad\n"); exit(3) }
+
+if mode == "del" or mode == "delcrash" {
+    i = 0
+    loop i < a2 {
+        id = a1 + i
+        r = bt.delete_row(_root_t, _root_i, id)
+        if r != 0 {
+            wr_txt("delete_row blad ")
+            print(r)
+            wr_txt(" przy id=")
+            print(id)
+            wr_txt("\n")
+            wr.rollback()
+            exit(4)
+        }
+        i = i + 1
+    }
+    wr_txt("usunieto wierszy: ")
+    print(a2)
+    wr_txt("\n")
+}
+
+if mode == "upd" {
+    i = 0
+    loop i < a2 {
+        id = a1 + i
+        L = cat_name(id % 90, sys.slice_ptr(_nm[0..16]))
+        val = 5000.0 + f64(i)
+        nnew = a3 + (i % 1000) + 1
+        r = bt.update_row(_root_t, _root_i, id, _nm[0..L], val, nnew)
+        if r != 0 {
+            wr_txt("update_row blad ")
+            print(r)
+            wr_txt(" przy id=")
+            print(id)
+            wr_txt("\n")
+            wr.rollback()
+            exit(4)
+        }
+        i = i + 1
+    }
+    wr_txt("zaktualizowano wierszy: ")
+    print(a2)
+    wr_txt("\n")
+}
+
+rc = bt.flush()
+if rc == 0 {
+    if mode == "delcrash" {
+        wr_txt("crash: strony w pliku, dziennik zostawiony, brak commitu\n")
+        exit(9)
+    }
+}
+if rc != 0 {
+    wr_txt("flush blad ")
+    print(rc)
+    wr_txt("\n")
+    wr.rollback()
+    exit(6)
+}
+rc = wr.commit()
+if rc != 0 {
+    wr_txt("commit blad ")
+    print(rc)
+    wr_txt("\n")
+    exit(5)
+}
+wr.unlock()
+wr.close_db()
+wr_txt("zatwierdzone\n")
+exit(0)

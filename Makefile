@@ -21,7 +21,7 @@ SRC    := core/db.core core/sql.core
 
 all: build
 
-build: build/q build/qt build/ref_all build/idx_scan_check build/syscall_check
+build: build/q build/qt build/ref_all build/idx_scan_check build/syscall_check build/pgtest build/wr_check build/ins_check build/dml_check
 
 $(DB):
 	@mkdir -p $(dir $(DB))
@@ -72,6 +72,38 @@ repro: $(STRATA)
 	$(STRATA) run core/index_cursor_check.core
 
 # kontrola warstwy systemowej zapisu (pread64/fsync/fdatasync/msync + mmap RW)
+# etap 5.0: enkoder strony — przepisanie kazdej strony w formie kanonicznej
+build/pgtest: core/pgtest.core $(STRATA)
+	@mkdir -p build
+	$(STRATA) build core/pgtest.core -o $@
+
+check-page: build/pgtest
+	python3 tools/check_page.py
+
+# etap 5.1: dziennik, atomowy commit, odtwarzanie po awarii
+build/wr_check: core/wr_check.core core/wr.core $(STRATA)
+	@mkdir -p build
+	$(STRATA) build core/wr_check.core -o $@
+
+check-tx: build/wr_check
+	python3 tools/check_tx.py
+
+# etap 5.2: INSERT z podzialami stron i utrzymaniem indeksu
+build/ins_check: core/ins_check.core core/bt.core core/wr.core $(STRATA)
+	@mkdir -p build
+	$(STRATA) build core/ins_check.core -o $@
+
+check-ins: build/ins_check build/q
+	python3 tools/check_ins.py
+
+# etap 5.3: DELETE, UPDATE, freelist
+build/dml_check: core/dml_check.core core/bt.core core/wr.core $(STRATA)
+	@mkdir -p build
+	$(STRATA) build core/dml_check.core -o $@
+
+check-del: build/dml_check build/ins_check build/q
+	python3 tools/check_del.py
+
 check-sys: build/syscall_check
 	taskset -c 0 ./build/syscall_check
 

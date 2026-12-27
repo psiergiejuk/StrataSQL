@@ -21,10 +21,18 @@ na bazie 200 000 wierszy: **22,6 ms** w StrataSQL vs **86,3 ms** w `sqlite3 3.46
 | 3 | seek po rowid, kursor indeksu, top-N, `GROUP BY` | ✅ |
 | 4a | odwrotny skan indeksu, indeks pokrywający, haszowany `GROUP BY`, leksykograficzny `ORDER BY` tekstu | ✅ |
 | 4b | overflow pages, BLOB, `DISTINCT`, `JOIN`, podzapytania | ⬜ |
-| 5 | **zapis** (`INSERT`/`UPDATE`/`DELETE`, dziennik, transakcje) — plan i audyt w [docs/ZAPIS.md](docs/ZAPIS.md) | 🔧 w toku |
+| 5.0 ✅ | **enkoder strony**: przepisanie każdej strony w formie kanonicznej (`make check-page`) | ✅ |
+| 5.1 ✅ | **dziennik rollback + atomowy commit** w formacie SQLite, odtwarzanie po awarii (`make check-tx`) | ✅ |
+| 5.2 ✅ | **`INSERT`**: wstawianie w liściu, podziały stron, propagacja do korzenia, nowy korzeń, utrzymanie indeksu (`make check-ins`) | ✅ |
+| 5.3 ✅ | **`DELETE`/`UPDATE` + freelist**: usuwanie w miejscu, separatory, klucze promowane w indeksie, odzysk stron (`make check-del`) | ✅ |
+| 5.4 | SQL DML z `BEGIN/COMMIT/ROLLBACK` w `sql.core` | 🔧 w toku |
+| 5.5 | `UNIQUE`, indeksy wielokolumnowe, scalanie stron, jawne odmowy (WAL, `CHECK`, `FOREIGN KEY`, `COLLATE`, overflow) | ⬜ |
 
 **18/18 zapytań testowych zgodnych z `sqlite3`** (`make check`), kursor indeksu sprawdzony
-w obie strony (`make check-index`).
+w obie strony (`make check-index`), enkoder strony na 1847 stronach (`make check-page`),
+dziennik i trwałość w 7 scenariuszach (`make check-tx`) — w tym **dziennik naszej roboty
+odtwarzany przez `sqlite3` i dziennik `sqlite3` odtwarzany przez nasz kod**, za każdym razem
+z plikiem identycznym bajt w bajt.
 
 ## Szybki start
 
@@ -122,10 +130,20 @@ core/            źródła STRATA
   t1.core          demo etapu 1 (schemat + 3 wiersze + agregat)
   scan.core        pierwszy pilot (monolit, punkt odniesienia)
   syscall_check    kontrola warstwy systemowej zapisu (pread64/fsync/msync/mmap RW)
-  repro_*.core     reproduktory błędów kompilatora STRATA
+  pgtest.core      etap 5.0: enkoder strony — przepisuje każdą stronę w formie kanonicznej
+  wr.core          etap 5.1: open_rw, dziennik rollback, begin/commit/rollback/recover
+  wr_check.core    etap 5.1: scenariusze rollback/commit/awaria/odtworzenie
+  bt.core          etap 5.2: bufor stron, wstawianie w miejscu, podziały, indeks, kodowanie rekordów
+  ins_check.core   etap 5.2: wstawianie N wierszy transakcją (także tryb awarii)
+  dml_check.core   etap 5.3: DELETE/UPDATE/freelist w transakcji (także tryb awarii)
+  repro_*.core     reproduktory błędów kompilatora STRATA (m.in. repro_buf_f64.core = BUG #3)
 tools/
   gen.py           generator bazy (200k wierszy, seed 42)
   check.py         porównanie wyników z sqlite3 (multizbiór + tolerancja)
+  check_page.py    odbiór 5.0: integrity_check, dump, idempotencja, zapis przez sqlite3
+  check_tx.py      odbiór 5.1: rollback/commit/awaria/podarta strona/ucięty dziennik
+  check_ins.py     odbiór 5.2: 5000 INSERT, awaria flush->commit, czas vs sqlite3
+  check_del.py     odbiór 5.3: DELETE/UPDATE/freelist, awaria, czas vs sqlite3
 benchmarks/
   ref_all.c        te same zapytania przez C API SQLite
 docs/

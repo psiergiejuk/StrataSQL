@@ -112,3 +112,30 @@ Zapisane, bo każda z nich objawia się dopiero w działaniu, a nie w `strata ch
   sztuczek z `[4]f64` ani `__mem_ld64` (są w `30_symbols_expr.core` i `80_arm64.core`).
 - Nagłówek strony B-tree: liść ma **8** bajtów, wnętrze **12** (dodatkowe 4 B to prawy
   potomek) — tablica wskaźników komórek startuje odpowiednio od `+8` i `+12`.
+
+---
+
+## 3. Przypisanie `f64` do elementu `buf` jest cichym no-opem  🔴 OTWARTE
+
+**Reproduktor:** `core/repro_buf_f64.core` (`make` go zbuduje; kod wyjścia 1 = błąd obecny).
+
+```strata
+buf _f8[4]              // 8 bajtów oglądanych jako f64 (idiom z core/db.core)
+var _v: f64
+_v = 1000.0
+_f8[0] = _v             // ← wartość ginie, żadnego błędu ani ostrzeżenia
+p = sys.slice_ptr(_f8[0..4])
+print(__mem_ld8(p))     // 0, a powinno być 64 (0x40)
+```
+
+**Objaw:** osiem zer zamiast `64 143 64 0 0 0 0 0`. Odczyt działa (`return _f8[0]` w
+`db.core` czyta `f64` poprawnie od etapu 1), więc asymetria jest szczególnie myląca:
+kod, który *czyta* przez bufor, wygląda na sprawdzony, a *zapis* po cichu nic nie robi.
+
+**Jak to wyszło:** etap 5.2, zapis kolumny `REAL` — wiersze wchodziły do bazy, `sqlite3`
+je widział, ale `val` było zawsze `0.0`.
+
+**Obejście w projekcie:** bity IEEE-754 liczone arytmetycznie (`f64_bits()` w `core/bt.core`)
+— skalowanie przez potęgi dwójki jest dokładne, bo zmienia tylko wykładnik. Sprawdzone na
+`1000.0`, `1.5`, `2.25`, `0.5`, `1.0` i `0.1` (to ostatnie daje `3f b9 99 99 99 99 99 9a`,
+czyli pełną, niezaokrągloną mantysę).

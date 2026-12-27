@@ -1,0 +1,395 @@
+// wr.core — Etap 5.1: transakcje, dziennik rollback, atomowy commit.
+//
+// Format dziennika jest formatem SQLite (pager.c), a nie moim własnym:
+//   nagłówek 28 B: magic(8) nRec(4) cksumInit(4) dbSize(4) sectorSize(4) pageSize(4),
+//                  dopełniony zerami do rozmiaru sektora (512 B),
+//   rekord: pageNo(4) obraz strony(pageSize) suma(4),
+//   suma: cksumInit + suma bajtów strony co 200 B od końca (pager_cksum()).
+// Dzięki temu po zabiciu procesu w środku transakcji plik odtworzy nie tylko
+// nasz kod, ale i sqlite3 (dziennik „gorący").
+//
+// Kolejność trwałości (jak w SQLite):
+//   begin  -> nagłówek dziennika + fsync        (zanim tkniemy bazę)
+//   prep   -> obraz strony + fsync przed zmianą (robi to wywołujący: sync_journal)
+//   commit -> msync danych + fsync, licznik zmian +1, fsync, usunięcie dziennika
+//   rollback -> odtworzenie stron z dziennika, fsync, usunięcie dziennika
+import std.sys
+
+var _fd: i64
+var _dbc: i64            // ścieżka bazy jako cstring
+var _jpath: i64          // ścieżka dziennika jako cstring
+var _base: i64           // mmap RW bazy
+var _size: i64
+var _psize: i64
+var _npage: i64
+var _orig_npage: i64
+var _jfd: i64
+var _joff: i64
+var _cks: i64
+var _intx: i64
+var _ndirty: i64
+var _jdirty: i64         // dziennik ma rekordy jeszcze nie zsynchronizowane
+var _replayed: i64
+
+var _plist: [8192]i64    // strony już zapisane do dziennika w tej transakcji
+
+buf _paths[4096]
+buf _lk[32]              // struct flock: type(2) whence(2) pad(4) start(8) len(8) pid(4)         // 0..2047 ścieżka bazy, 2048..4095 dziennik
+buf _hdr[512]            // nagłówek dziennika (dopełniany do sektora)
+buf _rec[65544]          // rekord: 4 B numer + strona + 4 B suma
+
+fn be16(p: i64) -> i64 = (__mem_ld8(p) << 8) | __mem_ld8(p + 1)
+
+fn be32(p: i64) -> i64 {
+    return (__mem_ld8(p) << 24) | (__mem_ld8(p + 1) << 16) | (__mem_ld8(p + 2) << 8) | __mem_ld8(p + 3)
+}
+
+fn st32(p: i64, v: i64) {
+    __mem_st8(p, (v >> 24) & 255)
+    __mem_st8(p + 1, (v >> 16) & 255)
+    __mem_st8(p + 2, (v >> 8) & 255)
+    __mem_st8(p + 3, v & 255)
+}
+
+// skleja path + suffix w cstring pod adresem dst
+fn mkpath(dst: i64, path: []u8, suffix: []u8) {
+    i = 0
+    loop i < path.len {
+        __mem_st8(dst + i, __mem_ld8(sys.slice_ptr(path) + i))
+        i = i + 1
+    }
+    j = 0
+    loop j < suffix.len {
+        __mem_st8(dst + i + j, __mem_ld8(sys.slice_ptr(suffix) + j))
+        j = j + 1
+    }
+    __mem_st8(dst + i + suffix.len, 0)
+}
+
+pub fn page_size() -> i64 = _psize
+pub fn size() -> i64 = _size
+pub fn page_count() -> i64 = _npage
+pub fn in_tx() -> i64 = _intx
+pub fn dirty_pages() -> i64 = _ndirty
+pub fn replayed() -> i64 = _replayed
+pub fn base() -> i64 = _base
+
+// ---- suma kontrolna rekordu (identyczna z pager_cksum z SQLite) ----
+fn cksum(init: i64, p: i64, n: i64) -> i64 {
+    c = init
+    i = n - 200
+    loop i > 0 {
+        c = c + __mem_ld8(p + i)
+        i = i - 200
+    }
+    return c & 4294967295
+}
+
+pub fn open_rw(path: []u8) -> i64 {
+    mkpath(sys.slice_ptr(_paths[0..2048]), path, "")
+    mkpath(sys.slice_ptr(_paths[2048..4096]), path, "-journal")
+    _dbc = sys.slice_ptr(_paths[0..2048])
+    _jpath = sys.slice_ptr(_paths[2048..4096])
+    _fd = sys.open(_dbc, 2, 0)                 // O_RDWR
+    if _fd < 0 { return -1 }
+    _size = sys.lseek(_fd, 0, 2)
+    if _size < 512 { return -2 }
+    _base = sys.mmap(0, _size, 3, 1, _fd, 0)   // PROT_READ|PROT_WRITE, MAP_SHARED
+    if _base < 0 { return -3 }
+    _psize = be16(_base + 16)
+    if _psize == 1 { _psize = 65536 }
+    _npage = be32(_base + 28)
+    _orig_npage = _npage
+    return 0
+}
+
+// ---- blokady pliku (POSIX fcntl, te same, których używa SQLite) ----
+// SQLite bierze SHARED = F_RDLCK na zakresie od PENDING_BYTE, RESERVED/EXCLUSIVE =
+// F_WRLCK. Biorę F_WRLCK na całym pliku: obejmuje PENDING_BYTE, więc wykluczamy się
+// z każdą blokadą SQLite (i odwrotnie), kosztem tego, że czytelnicy też czekają.
+fn lk_set(t: i64) -> i64 {
+    p = sys.slice_ptr(_lk[0..32])
+    i = 0
+    loop i < 32 {
+        __mem_st8(p + i, 0)
+        i = i + 1
+    }
+    __mem_st8(p + 0, t)          // l_type: 0=RDLCK, 1=WRLCK, 2=UNLCK
+    __mem_st8(p + 2, 0)          // l_whence = SEEK_SET
+    __mem_st64(p + 8, 0)         // l_start = 0
+    __mem_st64(p + 16, 0)        // l_len = 0 -> do końca pliku i dalej
+    return sys.fcntl(_fd, 6, p)  // F_SETLK (bez czekania)
+}
+
+pub fn lock_shared() -> i64 = lk_set(0)
+pub fn lock_write() -> i64 = lk_set(1)
+pub fn unlock() -> i64 = lk_set(2)
+
+// ---- powiększenie pliku o strony (alokacja nowych stron B-drzewa) ----
+// Po ftruncate trzeba na nowo zmapować plik: stare mapowanie nie obejmuje
+// dopisanych stron. Nagłówek dostaje nowy page_count.
+pub fn grow(npages: i64) -> i64 {
+    if _intx == 1 {
+        prep(1)                 // obraz strony 1 (nagłówek z page_count) do dziennika
+        if sync_journal() != 0 { return -4 }
+    }
+    newsize = npages * _psize
+    if sys.ftruncate(_fd, newsize) != 0 { return -1 }
+    if sys.msync(_base, _size, 4) != 0 { return -2 }
+    sys.munmap(_base, _size)
+    _base = sys.mmap(0, newsize, 3, 1, _fd, 0)
+    if _base < 0 { return -3 }
+    _size = newsize
+    _npage = npages
+    st32(_base + 28, npages)          // page_count w nagłówku pliku
+    return 0
+}
+
+// przycięcie pliku do liczby stron (rollback do stanu sprzed transakcji)
+fn truncate_to(npages: i64) -> i64 {
+    newsize = npages * _psize
+    if newsize >= _size { return 0 }
+    sys.msync(_base, _size, 4)
+    sys.munmap(_base, _size)
+    if sys.ftruncate(_fd, newsize) != 0 { return -1 }
+    _base = sys.mmap(0, newsize, 3, 1, _fd, 0)
+    if _base < 0 { return -2 }
+    _size = newsize
+    _npage = npages
+    st32(_base + 28, npages)
+    return 1
+}
+
+pub fn close_db() -> i64 {
+    sys.munmap(_base, _size)
+    return sys.close(_fd)
+}
+
+// ---- początek transakcji: dziennik z nagłówkiem, utrwalony ----
+pub fn begin() -> i64 {
+    if _intx == 1 { return -1 }
+    _jfd = sys.open(_jpath, 578, 420)          // O_RDWR|O_CREAT|O_TRUNC, 0644
+    if _jfd < 0 { return -2 }
+
+    h = sys.slice_ptr(_hdr[0..512])
+    i = 0
+    loop i < 512 {
+        __mem_st8(h + i, 0)
+        i = i + 1
+    }
+    __mem_st8(h + 0, 217)                      // 0xd9d505f920a163d7
+    __mem_st8(h + 1, 213)
+    __mem_st8(h + 2, 5)
+    __mem_st8(h + 3, 249)
+    __mem_st8(h + 4, 32)
+    __mem_st8(h + 5, 161)
+    __mem_st8(h + 6, 99)
+    __mem_st8(h + 7, 215)
+    st32(h + 8, 4294967295)                    // nRec: liczba rekordów nieznana
+    // ziarno sumy kontrolnej: nie musi być losowe, byle stałe w obrębie transakcji
+    _cks = (be32(_base + 24) ^ 2654435769) & 4294967295
+    st32(h + 12, _cks)
+    st32(h + 16, _npage)                       // rozmiar bazy przed transakcją
+    st32(h + 20, 512)                          // rozmiar sektora
+    st32(h + 24, _psize)
+
+    w = sys.pwrite64(_jfd, h, 512, 0)
+    f = sys.fsync(_jfd)
+    if w != 512 or f != 0 {
+        sys.close(_jfd)
+        sys.unlink(_jpath)
+        return -3
+    }
+    _joff = 512
+    _ndirty = 0
+    _jdirty = 0
+    _intx = 1
+    return 0
+}
+
+fn already(pg: i64) -> i64 {
+    i = 0
+    loop i < _ndirty {
+        if _plist[i] == pg { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// ---- zapisz obraz strony do dziennika (przed jej zmianą) ----
+pub fn prep(pg: i64) -> i64 {
+    if _intx != 1 { return -1 }
+    if pg < 1 or pg > _npage { return -2 }
+    // Strona nowa (poza rozmiarem sprzed transakcji) nie ma stanu, do którego
+    // można wrócić — rollback przycina plik (truncate_to), więc nie journalujemy.
+    if pg > _orig_npage { return 0 }
+    if already(pg) == 1 { return 0 }
+    if _ndirty >= 8192 { return -3 }
+    r = sys.slice_ptr(_rec[0..65544])
+    st32(r, pg)
+    src = _base + (pg - 1) * _psize
+    i = 0
+    loop i < _psize {
+        __mem_st8(r + 4 + i, __mem_ld8(src + i))
+        i = i + 1
+    }
+    st32(r + 4 + _psize, cksum(_cks, r + 4, _psize))
+    w = sys.pwrite64(_jfd, r, _psize + 8, _joff)
+    if w != _psize + 8 { return -4 }
+    _joff = _joff + _psize + 8
+    _plist[_ndirty] = pg
+    _ndirty = _ndirty + 1
+    _jdirty = 1
+    return 0
+}
+
+// Dziennik musi być na dysku, zanim zmieni się baza. Wywołać PO wszystkich
+// prep() w transakcji, a PRZED pierwszą modyfikacją strony.
+pub fn sync_journal() -> i64 {
+    r = sys.fsync(_jfd)
+    _jdirty = 0
+    return r
+}
+
+// Dziennik musi być trwały ZANIM zmieni się strona bazy. Wołane przez warstwę
+// B-drzewa przy każdym zapisie strony (jedno fsync na stronę).
+pub fn ensure_synced() -> i64 {
+    if _jdirty == 1 { return sync_journal() }
+    return 0
+}
+
+// ---- commit: dane, licznik zmian, fsync, usunięcie dziennika ----
+pub fn commit() -> i64 {
+    if _intx != 1 { return -1 }
+    m1 = sys.msync(_base, _size, 4)            // MS_SYNC
+    f1 = sys.fsync(_fd)
+    cc = (be32(_base + 24) + 1) & 4294967295
+    st32(_base + 24, cc)                       // change counter
+    st32(_base + 92, cc)                       // version-valid-for
+    m2 = sys.msync(_base, _size, 4)
+    f2 = sys.fsync(_fd)
+    c = sys.close(_jfd)
+    u = sys.unlink(_jpath)
+    _intx = 0
+    if m1 != 0 or f1 != 0 or m2 != 0 or f2 != 0 { return -2 }
+    if u != 0 { return -3 }
+    return 0
+}
+
+// ---- odtworzenie stron z dziennika; zwraca liczbę odtworzonych stron ----
+// Dziennik SQLite może mieć KILKA segmentów: w środku pliku, w miejscu kolejnego
+// rekordu, leży świeży 28-bajtowy nagłówek (z nowym ziarnem sumy i rozmiarem
+// sektora). Odtwarzanie musi rozpoznawać granice segmentów po magicu — inaczej
+// kończy się na pierwszym z nich.
+fn is_magic(fd_j: i64, off: i64) -> i64 {
+    b = sys.slice_ptr(_hdr[0..512])
+    rd = sys.pread64(fd_j, b, 4, off)
+    if rd != 4 { return 0 }
+    if __mem_ld8(b) != 217 or __mem_ld8(b + 1) != 213 or __mem_ld8(b + 2) != 5 or __mem_ld8(b + 3) != 249 {
+        return 0
+    }
+    return 1
+}
+
+fn replay_from(fd_j: i64, jsize: i64) -> i64 {
+    r = sys.slice_ptr(_rec[0..65544])
+    h = sys.slice_ptr(_hdr[0..512])
+    off = 0
+    init = _cks
+    sec = 512
+    n = 0
+    first = 1
+    loop off + 28 <= jsize {
+        hdr_here = 0
+        if first == 1 { hdr_here = 1 }
+        if first == 0 {
+            if is_magic(fd_j, off) == 1 { hdr_here = 1 }
+        }
+        if hdr_here == 1 {
+            rd = sys.pread64(fd_j, h, 28, off)
+            if rd != 28 { break }
+            if __mem_ld8(h + 0) != 217 or __mem_ld8(h + 1) != 213 or __mem_ld8(h + 2) != 5 or __mem_ld8(h + 3) != 249 {
+                break
+            }
+            sec = be32(h + 20)
+            psz = be32(h + 24)
+            init = be32(h + 12)
+            if psz != _psize { break }
+            if sec < 512 or sec > 65536 { sec = 512 }
+            if (sec & (sec - 1)) != 0 { sec = 512 }
+            off = off + sec
+            first = 0
+        } else {
+            // Przed nowym segmentem SQLite dopełnia dziennik zerami do granicy
+            // sektora — rekord o numerze strony 0 to takie właśnie dopełnienie.
+            if off + 4 > jsize { break }
+            rd = sys.pread64(fd_j, r, 4, off)
+            if rd != 4 { break }
+            pg = be32(r)
+            if pg == 0 {
+                nxt = ((off / sec) + 1) * sec
+                if nxt <= off { break }
+                off = nxt
+            }
+            if pg != 0 {
+            rd = sys.pread64(fd_j, r, _psize + 8, off)
+            if rd != _psize + 8 { break }
+            pg = be32(r)
+            if pg < 1 { break }
+            if be32(r + 4 + _psize) != cksum(init, r + 4, _psize) { break }
+            if pg <= _orig_npage {
+                w = sys.pwrite64(_fd, r + 4, _psize, (pg - 1) * _psize)
+                if w != _psize { break }
+                n = n + 1
+            }
+            off = off + _psize + 8
+            }
+        }
+    }
+    if n > 0 {
+        sys.msync(_base, _size, 4)
+        sys.fsync(_fd)
+    }
+    return n
+}
+
+pub fn rollback() -> i64 {
+    if _intx != 1 { return -1 }
+    js = sys.lseek(_jfd, 0, 2)
+    n = replay_from(_jfd, js)
+    t = truncate_to(_orig_npage)
+    sys.close(_jfd)
+    sys.unlink(_jpath)
+    _intx = 0
+    return n
+}
+
+// ---- odtworzenie po awarii: przy otwieraniu bazy ----
+// Zwraca: 0 = brak dziennika, >0 = liczba odtworzonych stron, <0 = dziennik odrzucony.
+pub fn recover() -> i64 {
+    jf = sys.open(_jpath, 0, 0)                // O_RDONLY
+    if jf < 0 { return 0 }
+    js = sys.lseek(jf, 0, 2)
+    if js < 28 {
+        sys.close(jf)
+        sys.unlink(_jpath)
+        return 0
+    }
+    h = sys.slice_ptr(_hdr[0..512])
+    rd = sys.pread64(jf, h, 28, 0)
+    if rd != 28 { sys.close(jf); return -1 }
+    if __mem_ld8(h + 0) != 217 or __mem_ld8(h + 1) != 213 or __mem_ld8(h + 2) != 5 or __mem_ld8(h + 3) != 249 {
+        sys.close(jf)
+        sys.unlink(_jpath)                     // nie nasz / uszkodzony nagłówek: nie ruszamy bazy
+        return -1
+    }
+    if be32(h + 24) != _psize { sys.close(jf); return -2 }
+    orig = be32(h + 16)
+    if orig > 0 { _orig_npage = orig }
+    n = replay_from(jf, js)
+    truncate_to(_orig_npage)
+    sys.close(jf)
+    sys.unlink(_jpath)
+    _replayed = n
+    return n
+}

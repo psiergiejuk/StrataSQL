@@ -88,7 +88,9 @@ def main():
     ap.add_argument("--cpu", default="0")
     args = ap.parse_args()
 
-    out = subprocess.run(["taskset", "-c", args.cpu, args.bin], capture_output=True, text=True).stdout
+    # baza musi trafić do OBU stron — bez tego porównujemy sqlite3 na innej bazie
+    # niż czyta StrataSQL (błąd utajony od etapu 2, wyszedł dopiero przy check-ins)
+    out = subprocess.run(["taskset", "-c", args.cpu, args.bin, args.db], capture_output=True, text=True).stdout
     blocks, cur = {}, None
     for ln in out.split("\n"):
         if ln.startswith("# "):

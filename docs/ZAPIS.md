@@ -185,10 +185,10 @@ Każdy podetap kończy się twardym testem; bez zielonego testu nie idziemy dale
 
 | etap | zakres | kryterium odbioru |
 |---|---|---|
-| **5.0** | `core/pgtest.core`: przepisanie **każdej** strony kopii w formie kanonicznej (defragmentacja, bez zmiany treści) | `sha256` innych danych niezmieniony, `sqlite3` czyta wszystko, `integrity_check` = ok — to sprawdza mój enkoder strony na 1847 stronach prawdziwego pliku |
-| **5.1** | `open_rw`, dziennik, `begin/commit/rollback`, `fsync`/`msync`, odtwarzanie dziennika przy otwarciu | zmiana + rollback → plik **bajt w bajt** identyczny (`sha256`); commit → `change counter` +1, `sqlite3` czyta, `integrity_check` ok |
-| **5.2** | `INSERT` (dopisywanie do tabeli: liść, podział, propagacja, nowy korzeń) + **utrzymanie indeksu** | 5 000 wstawionych wierszy do kopii: `count`/`sum` zgodne z oczekiwanymi, `integrity_check` ok, `WHERE n = …` w `sqlite3` znajduje nowe wiersze |
-| **5.3** | `DELETE` (usuwanie komórek, separatory, puste strony), `UPDATE` (usuń+wstaw) | usunięcie 10% wierszy i podmiana wartości: `count`/`sum` zgodne, `integrity_check` ok |
+| **5.0** ✅ | `core/pgtest.core`: przepisanie **każdej** strony kopii w formie kanonicznej (defragmentacja, bez zmiany treści) | **zrobione** — `make check-page`: `integrity_check` ok, `.dump` identyczny, idempotencja, 35,1 ms na 1847 stron |
+| **5.1** ✅ | `open_rw`, dziennik, `begin/commit/rollback`, `fsync`/`msync`, odtwarzanie dziennika przy otwarciu | **zrobione** — `make check-tx`: rollback bajt w bajt, commit → licznik zmian +1, obustronna zgodność dziennika z `sqlite3` (nasz dziennik odtwarza sqlite3 i odwrotnie, 1260 stron), podarta strona i ucięty dziennik |
+| **5.2** ✅ | `INSERT` (dopisywanie do tabeli: liść, podział, propagacja, nowy korzeń) + **utrzymanie indeksu** | **zrobione** — `make check-ins`: 5 000 wierszy, `integrity_check` ok, `count`/`sum(n)`/`cat21` zgodne, każdy wiersz co do wartości, indeks w planie, awaria między `flush` a `commit` odtwarzana przez nas i przez `sqlite3` (plik bajt w bajt) |
+| **5.3** ✅ | `DELETE` (usuwanie komórek, separatory, puste strony), `UPDATE` (usuń+wstaw) | **zrobione** — `make check-del`: INSERT 5000 → DELETE 5000 wraca do sum oryginału, freelist 62 strony i ponowne użycie (page_count bez zmian), UPDATE z aktualizacją indeksu, awaria w trakcie DELETE odtwarzana bajt w bajt |
 | **5.4** | SQL: `INSERT/UPDATE/DELETE`, `BEGIN/COMMIT/ROLLBACK`, `PRAGMA integrity_check` własny | `make check-dml` porównuje stan bazy po serii operacji z tym samym ciągiem w `sqlite3` |
 | **5.5** | `UNIQUE`, wielokolumnowe indeksy, `freelist` i scalanie stron, `AUTOINCREMENT` | `integrity_check` + test na dwóch niezależnych plikach |
 

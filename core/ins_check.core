@@ -1,0 +1,177 @@
+// ins_check.core — odbiór etapu 5.2: wstawianie wierszy do prawdziwej bazy.
+//
+//   build/ins_check <baza> <ile> [pierwszy_id]
+//
+// Wstawia <ile> wierszy (id = pierwszy_id, pierwszy_id+1, ...) z kolumnami
+// cat = "cat<id%90>", val = 1000.0 + numer, n = (numer % 1000) + 1 — do tabeli t
+// i do indeksu idx_n, w JEDNEJ transakcji, z blokadą pliku i dziennikiem.
+//
+// Korzenie drzew czytam z sqlite_master przez db.core (czytnik z etapów 1–4),
+// żeby nie wpisywać numerów stron na sztywno.
+import std.sys
+import std.os
+import wr
+import bt
+
+var _root_t: i64
+var _root_i: i64
+var _fails: i64
+
+buf _nm[16]
+
+fn wr_txt(txt: []u8) {
+    sys.write(1, sys.slice_ptr(txt), txt.len)
+}
+
+// "cat" + liczba dziesiętna do bufora; zwraca długość
+fn cat_name(k: i64, dst: i64) -> i64 {
+    __mem_st8(dst, 99)
+    __mem_st8(dst + 1, 97)
+    __mem_st8(dst + 2, 116)
+    v = k
+    if v < 0 { v = 0 }
+    // policz cyfry
+    d = 1
+    t = v
+    loop t >= 10 {
+        d = d + 1
+        t = t / 10
+    }
+    i = 0
+    loop i < d {
+        dig = (v / pow10(d - 1 - i)) % 10
+        __mem_st8(dst + 3 + i, 48 + dig)
+        i = i + 1
+    }
+    return 3 + d
+}
+
+// liczba dziesiętna z napisu (argv)
+fn parse_int(s: []u8) -> i64 {
+    v = 0
+    i = 0
+    loop i < s.len {
+        c = __mem_ld8(sys.slice_ptr(s) + i)
+        if c >= 48 {
+            if c <= 57 { v = v * 10 + (c - 48) }
+        }
+        i = i + 1
+    }
+    return v
+}
+
+fn pow10(e: i64) -> i64 {
+    r = 1
+    i = 0
+    loop i < e {
+        r = r * 10
+        i = i + 1
+    }
+    return r
+}
+
+// korzenie tabeli i indeksu ze schematu (bt.schema_root czyta sqlite_master)
+fn find_roots(path: []u8) -> i64 {
+    _root_t = bt.schema_root("t")
+    if _root_t < 1 { return -2 }
+    _root_i = bt.schema_root("idx_n")
+    if _root_i < 1 { return -3 }
+    return 0
+}
+
+// tryb: "insert" (domyslnie) albo "crash" — zrzut bufora, potem smierc bez commitu
+mode = "insert"
+if os.argc() > 4 { mode = os.argv(4) }
+
+path = os.argv(1)
+count = 1
+if os.argc() > 2 { count = parse_int(os.argv(2)) }
+first = 200001
+if os.argc() > 3 { first = parse_int(os.argv(3)) }
+
+rc = wr.open_rw(path)
+if rc != 0 { wr_txt("open_rw blad\n"); exit(2) }
+n = wr.recover()
+if n != 0 {
+    wr_txt("uwaga: odtworzono ")
+    print(n)
+    wr_txt(" stron z dziennika\n")
+}
+bt.init()
+
+rc = find_roots(path)
+if rc != 0 {
+    wr_txt("ins_check: nie znalazlem korzeni (kod ")
+    print(rc)
+    wr_txt(")\n")
+    exit(2)
+}
+wr_txt("korzen tabeli t: ")
+print(_root_t)
+wr_txt(", korzen idx_n: ")
+print(_root_i)
+wr_txt("\n")
+
+if wr.lock_write() != 0 { wr_txt("nie udalo sie zalozyc blokady\n"); exit(3) }
+
+rc = wr.begin()
+if rc != 0 { wr_txt("begin blad\n"); exit(3) }
+
+i = 0
+loop i < count {
+    id = first + i
+    L = cat_name(id % 90, sys.slice_ptr(_nm[0..16]))
+    val = 1000.0 + f64(i)
+    ncol = (i % 1000) + 1
+    r = bt.insert_row(_root_t, _root_i, id, _nm[0..L], val, ncol)
+    if r != 0 {
+        wr_txt("insert_row blad ")
+        print(r)
+        wr_txt(" przy i=")
+        print(i)
+        wr_txt("\n")
+        wr.rollback()
+        wr.unlock()
+        exit(4)
+    }
+    i = i + 1
+}
+
+// zrzut bufora stron: dziennik (obrazy sprzed zmian) + strony do pliku
+rc = bt.flush()
+if rc != 0 {
+    wr_txt("flush blad ")
+    print(rc)
+    wr_txt("\n")
+    wr.rollback()
+    exit(6)
+}
+
+// tryb awarii: strony juz w pliku, dziennik zostaje niezamkniety
+if mode == "crash" {
+    wr_txt("crash: ")
+    print(count)
+    wr_txt(" wierszy w pliku, dziennik zostawiony, brak commitu\n")
+    exit(9)
+}
+
+rc = wr.commit()
+if rc != 0 {
+    wr_txt("commit blad ")
+    print(rc)
+    wr_txt("\n")
+    exit(5)
+}
+wr.unlock()
+wr.close_db()
+
+wr_txt("wstawiono wierszy: ")
+print(count)
+wr_txt("  (id ")
+print(first)
+wr_txt("..")
+print(first + count - 1)
+wr_txt("), transakcja zatwierdzona\n")
+
+if _fails == 0 { exit(0) }
+exit(1)

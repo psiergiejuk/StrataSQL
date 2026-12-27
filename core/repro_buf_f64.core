@@ -1,0 +1,30 @@
+// repro_buf_f64.core — BUG #3 kompilatora STRATA: przypisanie f64 do elementu `buf`
+// jest CICHYM no-opem (bez błędu, bez ostrzeżenia), a odczyt działa.
+//
+//   build/repro_buf_f64
+//   oczekiwane: 1000.0 = 0x408F400000000000 -> bajty 64 143 64 0 0 0 0 0
+//   jest:       osiem zer (przypisanie nic nie zapisało)
+import std.sys
+
+buf _f8[4]              // 8 bajtów oglądanych jako f64 — idiom z core/db.core
+var _v: f64
+
+_v = 1000.0
+_f8[0] = _v             // ← tu ginie wartość
+
+p = sys.slice_ptr(_f8[0..4])
+print("bajty po przypisaniu: ")
+i = 0
+loop i < 8 {
+    print(__mem_ld8(p + i))
+    print(" ")
+    i = i + 1
+}
+print("\n")
+
+if __mem_ld8(p) == 64 {
+    print("OK: przypisanie dziala\n")
+    exit(0)
+}
+print("BUG: przypisanie f64 do elementu buf nie zapisalo nic\n")
+exit(1)
