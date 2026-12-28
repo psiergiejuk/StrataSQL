@@ -31,10 +31,13 @@ na bazie 200 000 wierszy: **22,6 ms** w StrataSQL vs **86,3 ms** w `sqlite3 3.46
 | 5.8 ✅ | `!=` (alias `<>`), **naprawa `ORDER BY id DESC`** (zwracał rosnąco — cicho błędny), scalanie liści sprawdzone i wycofane (wynik negatywny, patrz `docs/PROGRESS.md`) | ✅ |
 | 6 ✅ | **overflow pages i BLOB**: rekordy do 256 kB czytane z łańcucha stron overflow, tekst/BLOB w całości, sortowanie i `GROUP BY` takich wierszy (`make check-overflow`) | ✅ |
 | 7 ✅ | **`DISTINCT`, `IN`, `LIKE 'prefiks%'`, `LIMIT n OFFSET m`**, `LIMIT` przy `GROUP BY`, `BLOB` > `TEXT` w porównaniach, teksty porównywane po całej długości | ✅ |
-| 8 ✅ | **`HAVING`** (agregaty także nieobecne w `SELECT`, obie ścieżki `GROUP BY`, `LIMIT/OFFSET` po odsianiu grup) + jawna odmowa dla `sum/min/max/avg` na kolumnie tekstowej (`make check`: 48/48) | ✅ |
+| 8 ✅ | **`HAVING`** (agregaty także nieobecne w `SELECT`, obie ścieżki `GROUP BY`, `LIMIT/OFFSET` po odsianiu grup) + jawna odmowa dla `sum/min/max/avg` na kolumnie tekstowej | ✅ |
+| 9 ✅ | **pełny `LIKE`** (`%` i `_` w środku), **`BETWEEN`**, **`count(DISTINCT x)`/`sum(DISTINCT x)`** (także przy `GROUP BY`), **`LIMIT -1`**, naprawa **kolejności grup po kolumnie tekstowej** (`GROUP BY cat ORDER BY cat` dawało porządek skrótu) | ✅ |
+| 11 ✅ | **`NOT BETWEEN`**, **`LIKE … ESCAPE`**, **`ORDER BY <numer>`**, **`ORDER BY <agregat>`** (`ORDER BY count(*) DESC`), **szybszy sorter** (quicksort zamiast kopca: 0,35→0,30 s), naprawa **`ORDER BY <kolumna indeksu> DESC` z zakresem** (czytało klucz zamiast rowidu — cicho zły wynik) i **remisów przy `DESC`** (rowid wg kierunku, jak w `sqlite3`; `make check`: 89/89) | ✅ |
+| 10 ✅ | **`min`/`max` na kolumnie tekstowej** (porządek `liczba < TEXT < BLOB`), **`BLOB` vs `TEXT` w `ORDER BY`** ( było: BLOB sortowany jak tekst — cicho zła kolejność), **`TEXT` i `BLOB` jako różne wartości** w `GROUP BY`/`DISTINCT` (były zlewane w jedną grupę), `GROUP BY <tekst> ORDER BY <tekst>` w wariancie sortującym (`make check`: 75/75) | ✅ |
 | 5.7 ✅ | **jawne odmowy**: WAL, `UNIQUE`, `CHECK`, `FOREIGN KEY`, `COLLATE`, `AUTOINCREMENT`, dodatkowe indeksy, triggery, indeks wielokolumnowy (`make check-refuse`) | ✅ |
 
-**13/13 kontroli zielonych**, `make check` porównuje **48/48 zapytań** (w tym 3 jawne odmowy), `make check-overflow` **22/22**
+**13/13 kontroli zielonych**, `make check` porównuje **89/89 zapytań** (w tym 7 jawnych odmów), `make check-overflow` **25/25**
 (długie rekordy, BLOB), `make check-refuse` **11/11** odmów dla konstrukcji, których zapis nie utrzyma,
 kursor indeksu sprawdzony w obie strony (`make check-index`), enkoder strony na 1847 stronach
 (`make check-page`), dziennik i trwałość w 7 scenariuszach (`make check-tx`) — w tym **dziennik naszej roboty
@@ -68,11 +71,13 @@ SELECT [DISTINCT] * | kolumna[, ...] | rowid | id (alias PK)
 FROM tabela
 [WHERE kol {= != > >= < <=} literal [AND ...]]
 [WHERE kol [NOT] IN (literał, ...)]         -- do 16 wartości
-[WHERE kol [NOT] LIKE 'prefiks%']           -- tylko prefiks, bez `_`
+[WHERE kol [NOT] LIKE 'wzorzec']            -- `%` dowolny ciąg, `_` jeden bajt
+[WHERE kol [NOT] BETWEEN literał AND literał]
+[WHERE kol [NOT] LIKE 'wzorzec' [ESCAPE 'znak']]
 [GROUP BY kol]
 [HAVING agregat {= != < <= > >=} liczba [AND ...]]
-[ORDER BY kol [ASC|DESC]]
-[LIMIT n [OFFSET m] | LIMIT m, n]
+[ORDER BY { kol | numer | agregat } [ASC|DESC]]
+[LIMIT n [OFFSET m] | LIMIT m, n]           -- n = -1: bez limitu
 ```
 
 - literały: liczby całkowite, zmiennoprzecinkowe, tekst w apostrofach;
@@ -81,9 +86,15 @@ FROM tabela
 - **`HAVING`** — filtr po agregatach (`count(*)`, `count(kol)`, `sum`, `min`, `max`,
   `avg`), także po agregacie nieobecnym w `SELECT`; działa w obu ścieżkach `GROUP BY`
   i przy agregacie bez grupowania;
-- **`DISTINCT`** (także wielokolumnowy), **`IN (...)`**, **`LIKE 'prefiks%'`**
-  (bez rozróżniania wielkości liter, jak `sqlite3`) oraz **`LIMIT n OFFSET m`**
-  / `LIMIT m, n` — `LIMIT` działa też przy `GROUP BY`;
+- **`DISTINCT`** (także wielokolumnowy), **`DISTINCT` w agregacie**
+  (`count(DISTINCT x)`, `sum(DISTINCT x)`), **`IN (...)`**, **`LIKE`** z `%` i `_`
+  w dowolnym miejscu (bez rozróżniania wielkości liter, jak `sqlite3`),
+  **`BETWEEN a AND b`** oraz **`LIMIT n OFFSET m`** / `LIMIT m, n` —
+  `LIMIT` działa też przy `GROUP BY`, a `LIMIT -1` znaczy „bez limitu”;
+- **`min`/`max` na kolumnie tekstowej**: porządek `liczba < TEXT < BLOB`,
+  teksty porównywane po całej wartości; `BLOB` w `ORDER BY` sortuje się po tekście,
+  a `TEXT` i `BLOB` o tych samych bajtach to **różne** wartości (w `GROUP BY`,
+  `DISTINCT` i w porządku sortowania);
 - porównania tekstów idą po **całej wartości** (nie po 256-bajtowym prefiksie),
   a kolejność klas wartości jest jak w SQLite: `BLOB` > `TEXT`;
 - plan dostępu: **seek po rowid**, **kursor indeksu** (w przód i **wstecz**),
@@ -184,18 +195,13 @@ patches/
 0. **zapis** — audyt i plan krok po kroku: [docs/ZAPIS.md](docs/ZAPIS.md) (zaczynamy od dziennika
    i atomowego commitu, bo bez tego reszta jest nieodpowiedzialna),
 1. indeksy wielokolumnowe i pokrywające (`WHERE a=? AND b=?`),
-2. `min`/`max` na kolumnie tekstowej (dziś jawna odmowa) — potrzebny porządek
-   leksykograficzny w agregatach, nie tylko liczbowy,
-3. porządek `BLOB` vs `TEXT` w `ORDER BY` (w porównaniach `WHERE` już poprawiony;
-   sortowanie nadal traktuje BLOB jak tekst),
-4. zapis rekordów z overflow (dziś `INSERT`/`UPDATE` przyjmują tylko rekord
+2. zapis rekordów z overflow (dziś `INSERT`/`UPDATE` przyjmują tylko rekord
    mieszczący się w komórce strony; dłuższy literał → jawna odmowa),
-5. `LIKE` z `_` i `%` w środku wzorca, wyrażenia w `HAVING` (`sum(n)/2223 > 0`),
-   `LIMIT` z ujemną wartością (`LIMIT -1 OFFSET n`) — dziś jawne odmowy,
-6. szybszy sorter: sortowanie przez wstawianie dla małych `LIMIT` + wpis 24 B dla liczb,
-7. `JOIN`, podzapytania — świadomie poza zakresem.
+4. wyrażenia w `HAVING` (`sum(n)/2223 > 0`), funkcje skalarne (`upper`/`lower`/
+   `substr`), `ORDER BY a, b` — dziś jawne odmowy (`ORDER BY` po wielu kolumnach),
+5. `JOIN`, podzapytania — świadomie poza zakresem.
 
-Pierwszeństwo ma to, co daje mierzalny efekt: pozycje 1 i 2 zmieniają plan dostępu.
+Pierwszeństwo ma to, co daje mierzalny efekt: pozycja 1 zmienia plan dostępu.
 
 ## Licencja
 

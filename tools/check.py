@@ -61,6 +61,49 @@ QUERIES = [
     "SELECT count(*) FROM t HAVING count(*) > 5",
     "SELECT count(*) FROM t HAVING count(*) > 500000",
     "SELECT cat, count(*), sum(n), min(n), max(n), avg(n) FROM t GROUP BY cat HAVING min(n) < 3",
+    # etap 9: pełny LIKE (% i _ w środku wzorca), BETWEEN, DISTINCT w agregacie, LIMIT -1
+    "SELECT count(*) FROM t WHERE cat LIKE 'cat1_0'",
+    "SELECT count(*) FROM t WHERE cat LIKE '%at12'",
+    "SELECT count(*) FROM t WHERE cat LIKE 'c%t1%'",
+    "SELECT count(*) FROM t WHERE cat LIKE '%'",
+    "SELECT count(*) FROM t WHERE cat LIKE 'CAT9%'",
+    "SELECT count(*) FROM t WHERE n BETWEEN 995 AND 999",
+    "SELECT id FROM t WHERE n BETWEEN 999 AND 1000 ORDER BY id LIMIT 3",
+    "SELECT count(*) FROM t WHERE n >= 995 AND n BETWEEN 996 AND 997",
+    "SELECT count(*) FROM t WHERE cat BETWEEN 'cat1' AND 'cat2'",
+    "SELECT count(DISTINCT cat) FROM t",
+    "SELECT sum(DISTINCT n), count(DISTINCT n) FROM t",
+    "SELECT count(*), count(DISTINCT cat), count(DISTINCT n) FROM t",
+    "SELECT count(DISTINCT val) FROM t WHERE n >= 995",
+    "SELECT cat, count(DISTINCT n) FROM t GROUP BY cat",
+    "SELECT cat, sum(DISTINCT n) FROM t GROUP BY cat HAVING count(*) > 2222",
+    "SELECT id FROM t ORDER BY id LIMIT -1 OFFSET 199997",
+    # GROUP BY po TEKŚCIE + ORDER BY: wcześniej grupy szły w porządku skrótu FNV
+    "SELECT cat, count(*) FROM t GROUP BY cat ORDER BY cat LIMIT 3 OFFSET 87",
+    # etap 10: min/max na kolumnie TEKSTOWEJ (porządek leksykograficzny po całej
+    # wartości, liczba < TEXT < BLOB) — wcześniej jawna odmowa
+    "SELECT min(cat), max(cat) FROM t",
+    "SELECT min(cat) FROM t",
+    "SELECT max(cat) FROM t",
+    "SELECT cat, max(cat) FROM t GROUP BY cat",
+    "SELECT cat, min(cat) FROM t GROUP BY cat ORDER BY cat LIMIT 3",
+    "SELECT n, min(cat), max(cat), count(*) FROM t GROUP BY n ORDER BY n LIMIT 4",
+    "SELECT count(DISTINCT cat), min(cat), max(cat) FROM t WHERE n >= 900",
+    "SELECT min(cat), sum(n) FROM t WHERE n BETWEEN 900 AND 950",
+    # etap 11: NOT BETWEEN, LIKE ... ESCAPE, ORDER BY <numer>, ORDER BY <agregat>
+    "SELECT count(*) FROM t WHERE n NOT BETWEEN 1 AND 990",
+    "SELECT id FROM t WHERE n NOT BETWEEN 995 AND 999 ORDER BY id LIMIT 4",
+    "SELECT count(*) FROM t WHERE cat NOT BETWEEN 'cat1' AND 'cat2'",
+    "SELECT count(*) FROM t WHERE cat LIKE '%!_%' ESCAPE '!'",
+    "SELECT count(*) FROM t WHERE cat LIKE 'cat1!0' ESCAPE '!'",
+    "SELECT count(*) FROM t WHERE cat LIKE 'cat1_0' ESCAPE '!'",
+    "SELECT DISTINCT n FROM t ORDER BY 1 DESC LIMIT 5",
+    "SELECT DISTINCT cat FROM t ORDER BY 1 LIMIT 3",
+    "SELECT cat, sum(n) FROM t GROUP BY cat ORDER BY sum(n) DESC LIMIT 4",
+    "SELECT cat, avg(val) FROM t GROUP BY cat ORDER BY avg(val) DESC LIMIT 3",
+    "SELECT cat, count(*) FROM t GROUP BY cat ORDER BY count(*) DESC",
+    "SELECT cat, count(*) FROM t GROUP BY cat ORDER BY 2 DESC",
+    "SELECT cat FROM t GROUP BY cat ORDER BY count(*) DESC",
 ]
 
 
@@ -68,9 +111,26 @@ QUERIES = [
 # „czy wynik jest ten sam" nie ma tu sensu, ale cicha bzdura (0 zamiast tekstu)
 # jest gorsza niż komunikat, więc pilnujemy, że odmowa nie zniknęła.
 EXPECT_ERR = [
-    "SELECT min(cat) FROM t",
-    "SELECT max(cat) FROM t",
-    "SELECT cat, max(cat) FROM t GROUP BY cat",
+    # etap 10: min/max na tekście DZIAŁA, ale sum/avg nadal odrzucamy (liczyłyby 0),
+    # a HAVING porównuje agregat z liczbą — min(cat) > 5 nie ma sensu
+    "SELECT sum(cat) FROM t",
+    "SELECT avg(cat) FROM t",
+    "SELECT cat FROM t GROUP BY cat HAVING min(cat) > 5",
+    "SELECT count(DISTINCT *) FROM t",
+    "SELECT count(*) FROM t WHERE cat LIKE 'c%t1' ESCAPE 'xy'",    # ESCAPE musi być 1 znakiem
+    "SELECT cat FROM t GROUP BY cat ORDER BY 2 DESC LIMIT 1",      # numer spoza projekcji
+]
+
+# Tu kolejność wierszy MUSI się zgadzać co do wiersza (pełny porządek w sqlite3),
+# bo wynik jest posortowany deterministycznie — a to właśnie ta ścieżka się myliła
+# (grupy po tekście w porządku skrótu zamiast leksykograficznego).
+STRICT_ORDER = [
+    "SELECT cat, count(*) FROM t GROUP BY cat ORDER BY cat LIMIT 3 OFFSET 87",
+    "SELECT cat, count(*) FROM t GROUP BY cat ORDER BY cat DESC LIMIT 4",
+    "SELECT cat, min(cat) FROM t GROUP BY cat ORDER BY cat LIMIT 3",
+    "SELECT n, min(cat), max(cat), count(*) FROM t GROUP BY n ORDER BY n LIMIT 4",
+    "SELECT id, n FROM t WHERE n BETWEEN 998 AND 999 ORDER BY n DESC LIMIT 3",
+    "SELECT id, n FROM t WHERE n <= 999 ORDER BY n DESC LIMIT 3",
 ]
 
 
@@ -170,7 +230,11 @@ def main():
             continue
         got_rows = parse_rows("\n".join(got))
         exp_rows = [tuple(norm(None if c is None else str(c)) for c in r) for r in exp]
-        if same_set(got_rows, exp_rows):
+        if q in STRICT_ORDER:
+            same = got_rows == exp_rows
+        else:
+            same = same_set(got_rows, exp_rows)
+        if same:
             print(f"OK    {q}  ({len(exp_rows)} wierszy)")
             ok += 1
         else:

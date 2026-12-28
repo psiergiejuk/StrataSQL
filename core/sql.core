@@ -8,6 +8,24 @@ import db
 import wr
 import bt
 
+// DISTINCT w agregacie — stan zbioru „już widzianych wartości” (deklaracje muszą
+// być przed pierwszym użyciem: STRATA nie robi forward-reference dla zmiennych)
+var _agsbase: i64
+var _ags_full: i64
+var _ags_n: i64
+var _ag_tk: [16]i64      // 1 = ten agregat trzyma tekst/BLOB
+var _ag_tc: [16]i64      // klasa trzymanej wartości: 1 liczba, 2 TEXT, 3 BLOB
+var _ag_tl: [16]i64      // długość trzymanego tekstu
+var _pj_txt: [16]i64     // 1 = min/max na kolumnie tekstowej (albo „innego” typu)
+var _pj_hastxt: i64      // 1 = któreś wyrażenie to min/max na tekście
+var _ag_tlong: i64       // 1 = tekst dłuższy niż bufor min/max (odmowa)
+buf _ag_tb[262144]       // 16 wpisów × 16 kB na wartość min/max
+var _ags_gid: i64      // numer grupy w bieżącym zapytaniu (wchodzi do sygnatury DISTINCT)
+var _agsx0: i64
+var _agsx1: i64
+var _pj_hasdst: i64
+var _agfull: i64
+buf _agst[8388608]        // 524288 slotów × 16 B
 var _ag_sumf: [16]f64
 var _ag_min: [16]f64
 var _ag_max: [16]f64
@@ -507,6 +525,7 @@ fn lex(src: i64, len: i64) {
 var _pj_kind: [16]i64    // 0=kolumna 1=count(*) 2=sum 3=min 4=max 5=avg
 var _pj_col: [16]i64     // indeks kolumny w schemacie (-1 dla count(*))
 var _pj_hide: [16]i64    // 1 = wpis dopisany tylko dla HAVING (nie wypisywany)
+var _pj_dst: [16]i64     // 1 = agregat z DISTINCT (count(DISTINCT x) itd.)
 var _pj_n: i64
 // etap 8: HAVING — warunki na agregatach (por. parse_having)
 var _hv_n: i64
@@ -538,10 +557,18 @@ var _in_o: [16]i64
 var _in_l: [16]i64
 var _lk_o: i64
 var _lk_l: i64
-var _lk_pct: i64         // 1 = wzorzec kończy się '%'
+var _lk_esc: i64         // znak ESCAPE dla LIKE (0 = brak)
 var _perr_msg: i64       // 1 = własny komunikat dla błędu parse_where (IN/LIKE)
 var _ob_col: i64         // -2 brak, -1 rowid, >=0 kolumna
 var _ob_desc: i64
+var _ob_pos: i64         // ORDER BY <numer porządkowy> (1 = pierwsza kolumna projekcji)
+var _ob_agg: i64         // 1 = ORDER BY <agregat>
+var _ob_agg_kind: i64
+var _ob_agg_off: i64
+var _ob_agg_len: i64
+var _ob_agg_star: i64
+var _ob_agg_col: i64
+var _ob_agg_pj: i64      // wpis projekcji z tym agregatem (-1 = brak)
 var _lim: i64
 var _off: i64            // OFFSET (etap 7.1) — ile wierszy pominac
 var _distinct: i64       // 1 = SELECT DISTINCT (etap 7.2)
@@ -579,6 +606,43 @@ fn parse_where() -> i64 {
         _wc_name_off[_wc_n] = _tv[_p]
         _wc_name_len[_wc_n] = _tl[_p]
         _p = _p + 1
+        if tok_is_kw(_p, "not") == 1 and tok_is_kw(_p + 1, "between") == 1 {
+            // NOT BETWEEN lo AND hi = (x < lo) ALBO (x > hi). To JEDEN warunek
+            // z alternatywą w środku (nie koniunkcja warunków), więc trzymamy go
+            // jako parę wpisów: op 12 (dolna granica) + op 13 (górna).
+            _wc_op[_wc_n] = 12
+            _p = _p + 2
+            if parse_lit_into(_wc_n) != 0 { _perr_msg = 4; return 45 }
+            if tok_is_kw(_p, "and") == 0 { _perr_msg = 4; return 45 }
+            _p = _p + 1
+            if _wc_n + 1 >= 8 { return 10 }
+            _wc_op[_wc_n + 1] = 13
+            _wc_col[_wc_n + 1] = -3
+            _wc_name_off[_wc_n + 1] = _wc_name_off[_wc_n]
+            _wc_name_len[_wc_n + 1] = _wc_name_len[_wc_n]
+            if parse_lit_into(_wc_n + 1) != 0 { _perr_msg = 4; return 45 }
+            _wc_n = _wc_n + 2
+            if tok_is_kw(_p, "and") == 1 { _p = _p + 1 } else { break }
+            continue
+        }
+        if tok_is_kw(_p, "between") == 1 {            // kol BETWEEN lo AND hi
+            _p = _p + 1
+            _wc_op[_wc_n] = 5                          // >= lo
+            if parse_lit_into(_wc_n) != 0 { return 10 }
+            if tok_is_kw(_p, "and") == 0 { _perr_msg = 4; return 45 }
+            _p = _p + 1
+            if _wc_n + 1 >= 8 { return 10 }
+            _wc_op[_wc_n + 1] = 3                      // <= hi
+            // drugi wpis dotyczy tej samej kolumny — resolve_all rozwiązuje nazwy
+            // dla każdego wpisu osobno, więc kopiujemy nazwę
+            _wc_col[_wc_n + 1] = -3
+            _wc_name_off[_wc_n + 1] = _wc_name_off[_wc_n]
+            _wc_name_len[_wc_n + 1] = _wc_name_len[_wc_n]
+            if parse_lit_into(_wc_n + 1) != 0 { return 10 }
+            _wc_n = _wc_n + 2
+            if tok_is_kw(_p, "and") == 1 { _p = _p + 1 } else { break }
+            continue
+        }
         if tok_is_kw(_p, "is") == 1 {                 // kol IS [NOT] NULL
             _p = _p + 1
             if tok_is_kw(_p, "not") == 1 { _wc_op[_wc_n] = 7; _p = _p + 1 }
@@ -601,7 +665,7 @@ fn parse_where() -> i64 {
             _p = _p + 1
             _wc_op[_wc_n] = 8
             if neg == 1 { _wc_op[_wc_n] = 9 }
-            if parse_in_list() != 0 { _perr_msg = 1; return 11 }
+            if parse_in_list() != 0 { _perr_msg = 1; return 41 }
             _wc_kind[_wc_n] = 0
             _wc_n = _wc_n + 1
             if _wc_n >= 8 { return 10 }
@@ -612,23 +676,18 @@ fn parse_where() -> i64 {
             _p = _p + 1
             _wc_op[_wc_n] = 10
             if neg == 1 { _wc_op[_wc_n] = 11 }
-            if _tk[_p] != 4 { _perr_msg = 2; return 12 }
+            if _tk[_p] != 4 { _perr_msg = 2; return 42 }
             _lk_o = _tv[_p]
             _lk_l = _tl[_p]
-            _lk_pct = 0
-            j = 0
-            bad = 0
-            loop j < _lk_l {
-                ch = __mem_ld8(sys.slice_ptr(_txt[0..4096]) + _lk_o + j)
-                if ch == 37 {
-                    if j != _lk_l - 1 { bad = 1 }
-                    _lk_pct = 1
-                }
-                if ch == 95 { bad = 1 }
-                j = j + 1
-            }
-            if bad == 1 { _perr_msg = 2; return 13 }
+            _lk_esc = 0
             _p = _p + 1
+            if tok_is_kw(_p, "escape") == 1 {
+                _p = _p + 1
+                if _tk[_p] != 4 { _perr_msg = 2; return 42 }
+                if _tl[_p] != 1 { _perr_msg = 2; return 43 }    // ESCAPE to DOKŁADNIE jeden znak
+                _lk_esc = __mem_ld8(sys.slice_ptr(_txt[0..4096]) + _tv[_p])
+                _p = _p + 1
+            }
             _wc_kind[_wc_n] = 0
             _wc_n = _wc_n + 1
             if _wc_n >= 8 { return 10 }
@@ -647,6 +706,14 @@ fn parse_where() -> i64 {
         if tok_is_kw(_p, "and") == 1 { _p = _p + 1 } else { break }
     }
     return 0
+}
+
+// Jeden literał (INT/REAL/'tekst') do wpisu warunku nr k; 0 = ok.
+fn parse_lit_into(k: i64) -> i64 {
+    if _tk[_p] == 2 { _wc_kind[k] = 0; _wc_i[k] = _tv[_p]; _p = _p + 1; return 0 }
+    if _tk[_p] == 3 { _wc_kind[k] = 1; _wc_f[k] = f64_from_parts(_tv[_p], _tl[_p]); _p = _p + 1; return 0 }
+    if _tk[_p] == 4 { _wc_kind[k] = 2; _wc_toff[k] = _tv[_p]; _wc_tlen[k] = _tl[_p]; _p = _p + 1; return 0 }
+    return 1
 }
 
 // Lista literałów w nawiasach: INT, REAL albo 'tekst' (do 16 wartości).
@@ -700,6 +767,10 @@ fn hv_bind() -> i64 {
             col = resolve_col(_hv_noff[j], _hv_nlen[j])
             if col == -4 or col == -1 { return 1 }
         }
+        if col >= 0 and (_hv_kind[j] == 3 or _hv_kind[j] == 4) {
+            // HAVING porównuje agregat z LICZBĄ — min/max po tekście nie ma sensu
+            if db.schema_type(col) >= 2 { return 2 }
+        }
         st = hv_slot(_hv_kind[j], col)
         if st < 0 { return 1 }
         _hv_pj[j] = st
@@ -715,10 +786,11 @@ fn agg_types_ok() -> i64 {
     loop i < _pj_n {
         k = _pj_kind[i]
         c = _pj_col[i]
-        if k == 2 or k == 3 or k == 4 or k == 5 {
+        // sum/avg na tekście/„innym” typie nadal odrzucamy (liczyłyby 0);
+        // min/max na tekście MA sens — porównujemy wartości, nie liczby
+        if k == 2 or k == 5 {
             if c >= 0 {
-                if db.schema_type(c) == 2 { return 1 }
-                if db.schema_type(c) == 3 { return 1 }
+                if db.schema_type(c) >= 2 { return 1 }
             }
         }
         i = i + 1
@@ -789,6 +861,12 @@ fn parse() -> i64 {
     _wc_n = 0
     _ob_col = -2
     _ob_desc = 0
+    _ob_pos = 0
+    _ob_agg = 0
+    _ob_agg_kind = 0
+    _ob_agg_star = 0
+    _ob_agg_col = -3
+    _ob_agg_pj = -1
     _lim = -1
     _off = 0
     _distinct = 0
@@ -797,6 +875,7 @@ fn parse() -> i64 {
     i = 0
     loop i < 16 {
         _pj_hide[i] = 0
+        _pj_dst[i] = 0
         i = i + 1
     }
     _p = 0
@@ -824,6 +903,14 @@ fn parse() -> i64 {
                 if _tk[_p] != 8 { _err = 3; return 3 }
                 _p = _p + 1
                 _pj_kind[_pj_n] = k
+                _pj_dst[_pj_n] = 0
+                if tok_is_kw(_p, "distinct") == 1 {
+                    // DISTINCT zmienia wynik tylko dla count i sum: min/max/avg
+                    // z DISTINCT to to samo co bez DISTINCT (sqlite3 tak samo).
+                    if k == 3 or k == 4 or k == 5 { _pj_dst[_pj_n] = 0 } else { _pj_dst[_pj_n] = 1 }
+                    _p = _p + 1
+                    if _tk[_p] == 6 { _err = 46; return 46 }   // count(DISTINCT *) — nie ma czego dedupować
+                }
                 if _tk[_p] == 6 { _pj_col[_pj_n] = -1; _p = _p + 1 }
                 else {
                     _pj_col[_pj_n] = -3
@@ -873,7 +960,7 @@ fn parse() -> i64 {
     _hv_on = 0
     if tok_is_kw(_p, "having") == 1 {
         _p = _p + 1
-        if parse_having() != 0 { _perr_msg = 3; return 19 }
+        if parse_having() != 0 { _perr_msg = 3; return 44 }
         _hv_on = 1
     }
     // ORDER BY
@@ -881,29 +968,64 @@ fn parse() -> i64 {
         _p = _p + 1
         if tok_is_kw(_p, "by") == 0 { _err = 11; return 11 }
         _p = _p + 1
-        if _tk[_p] != 1 { _err = 12; return 12 }
-        _ob_name_off = _tv[_p]
-        _ob_name_len = _tl[_p]
-        _ob_col = -3
-        _p = _p + 1
+        if _tk[_p] == 2 {
+            // ORDER BY <numer>: numer kolumny w projekcji (jak w sqlite3)
+            _ob_pos = _tv[_p]
+            _ob_col = -3
+            _p = _p + 1
+        } else if _tk[_p] == 1 and _tk[_p + 1] == 8 and (tok_is_kw(_p, "count") == 1 or tok_is_kw(_p, "sum") == 1 or tok_is_kw(_p, "min") == 1 or tok_is_kw(_p, "max") == 1 or tok_is_kw(_p, "avg") == 1) {
+            // ORDER BY <agregat>[(kol|*)] — porządek grup po wartości agregatu
+            ak = 1
+            if tok_is_kw(_p, "sum") == 1 { ak = 2 }
+            if tok_is_kw(_p, "min") == 1 { ak = 3 }
+            if tok_is_kw(_p, "max") == 1 { ak = 4 }
+            if tok_is_kw(_p, "avg") == 1 { ak = 5 }
+            _ob_agg = 1
+            _ob_agg_kind = ak
+            _ob_col = -3
+            _p = _p + 2
+            if _tk[_p] == 6 {
+                _ob_agg_star = 1
+                _ob_agg_col = -1
+                _p = _p + 1
+            } else {
+                _ob_agg_off = _tv[_p]
+                _ob_agg_len = _tl[_p]
+                _p = _p + 1
+            }
+            if _tk[_p] != 9 { _err = 12; return 12 }
+            _p = _p + 1
+        } else if _tk[_p] == 1 {
+            _ob_name_off = _tv[_p]
+            _ob_name_len = _tl[_p]
+            _ob_col = -3
+            _p = _p + 1
+        } else { _err = 12; return 12 }
         if tok_is_kw(_p, "desc") == 1 { _ob_desc = 1; _p = _p + 1 }
         else if tok_is_kw(_p, "asc") == 1 { _p = _p + 1 }
     }
     // LIMIT
     if tok_is_kw(_p, "limit") == 1 {
         _p = _p + 1
-        if _tk[_p] != 2 { _err = 13; return 13 }
+        negl = 0
+        if _tk[_p] == 12 {                      // minus: LIMIT -1 (SQLite: brak limitu)
+            negl = 1
+            _p = _p + 1
+        }
+        if _tk[_p] != 2 { _err = 30; return 30 }
         _lim = _tv[_p]
+        if negl == 1 { _lim = 0 - _lim }
+        if _lim < 0 { _lim = -1 }
         _p = _p + 1
         if _tk[_p] == 7 {                       // LIMIT offset, ile   (składnia SQLite)
-            if _tk[_p + 1] != 2 { _err = 13; return 13 }
+            if _tk[_p + 1] != 2 { _err = 30; return 30 }
             _off = _lim
             _lim = _tv[_p + 1]
             _p = _p + 2
         }
         if tok_is_kw(_p, "offset") == 1 {       // LIMIT ile OFFSET offset
             _p = _p + 1
-            if _tk[_p] != 2 { _err = 13; return 13 }
+            if _tk[_p] != 2 { _err = 30; return 30 }
             _off = _tv[_p]
             _p = _p + 1
         }
@@ -964,7 +1086,24 @@ fn resolve_all() -> i64 {
         if _wc_col[i] == -4 { return -1 }
         i = i + 1
     }
-    if _ob_col == -3 {
+    if _ob_pos > 0 {
+        idx = _ob_pos - 1
+        if _pj_n >= 1 and _pj_col[0] == -2 {
+            // `SELECT *`: numer pozycji to numer kolumny tabeli (zakres sprawdza exec)
+            _ob_col = _ob_pos - 1
+        } else if idx < 0 or idx >= _pj_n {
+            return -1
+        } else if _pj_kind[idx] == 0 {
+            _ob_col = _pj_col[idx]
+        } else {
+            _ob_agg = 1
+            _ob_agg_kind = _pj_kind[idx]
+            _ob_agg_col = _pj_col[idx]
+            _ob_agg_star = 0
+            if _pj_col[idx] == -1 { _ob_agg_star = 1 }
+        }
+    }
+    if _ob_col == -3 and _ob_agg == 0 {
         _ob_col = resolve_col(_ob_name_off, _ob_name_len)
         if _ob_col == -4 { return -1 }
     }
@@ -1086,27 +1225,64 @@ fn text_eq_lit(col: i64, off: i64, len: i64) -> i64 {
     return 1
 }
 
-// LIKE: obsługiwany tylko wzorzec `prefiks%` albo dokładny tekst, bez `_`.
-// ASCII porównujemy bez rozróżniania wielkości liter — tak robi sqlite3.
+// Dopasowanie LIKE. '%' = dowolny ciąg (także pusty), '_' = dokładnie jeden bajt,
+// ASCII porównywane bez rozróżniania wielkości liter — jak w sqlite3.
+// Klasyczny zachłanny matcher z cofaniem do ostatniego '%': poprawny bez ESCAPE.
+fn like_match(vp: i64, vl: i64, pp: i64, pl: i64, esc: i64) -> i64 {
+    i = 0
+    p = 0
+    star = -1
+    mark = 0
+    loop i < vl {
+        hit = 0
+        if p < pl {
+            c = __mem_ld8(pp + p)
+            lit = 0
+            if esc != 0 and c == esc {
+                // ESCAPE: następny znak wzorca jest zwykłym znakiem, nie wieloznakiem
+                if p + 1 >= pl { return 0 }              // ESCAPE na końcu wzorca
+                p = p + 1
+                c = __mem_ld8(pp + p)
+                lit = 1
+            }
+            if lit == 0 and c == 37 {
+                star = p
+                p = p + 1
+                mark = i
+                hit = 1
+            } else {
+                if lit == 0 and c == 95 { hit = 2 }
+                else { if lower(__mem_ld8(vp + i)) == lower(c) { hit = 2 } }
+                if hit == 2 {
+                    i = i + 1
+                    p = p + 1
+                }
+            }
+        }
+        if hit == 0 {
+            if star < 0 { return 0 }
+            mark = mark + 1
+            i = mark
+            p = star + 1
+        }
+    }
+    loop p < pl {
+        c = __mem_ld8(pp + p)
+        if esc != 0 and c == esc { return 0 }    // escapowany znak nie ma pokrycia
+        if c != 37 { return 0 }
+        p = p + 1
+    }
+    return 1
+}
+
+// LIKE na kolumnie: tekst z pliku (BLOB nie pasuje, liczby nie są rzutowane na tekst)
 fn like_col(col: i64) -> i64 {
     cc = mcol(col)
     if cc < 0 { return 0 }
-    // LIKE działa na tekście; BLOB nie pasuje (sqlite3: `blob LIKE 'B%'` = 0)
     if db.col_type(cc) < 12 or db.col_is_blob(cc) == 1 { return 0 }
-    p = db.col_text_raw(cc)
-    n = db.col_text_raw_len()
-    plen = _lk_l
-    if _lk_pct == 1 { plen = plen - 1 }
-    if n < plen { return 0 }
-    if _lk_pct == 0 and n != plen { return 0 }
-    i = 0
-    loop i < plen {
-        x = lower(__mem_ld8(p + i))
-        y = lower(__mem_ld8(sys.slice_ptr(_txt[0..4096]) + _lk_o + i))
-        if x != y { return 0 }
-        i = i + 1
-    }
-    return 1
+    vp = db.col_text_raw(cc)
+    vl = db.col_text_raw_len()
+    return like_match(vp, vl, sys.slice_ptr(_txt[0..4096]) + _lk_o, _lk_l, _lk_esc)
 }
 
 // IN: 1 = wartość kolumny jest na liście
@@ -1286,7 +1462,16 @@ fn plan_index(tp: i64, tl: i64) -> i64 {
             _ix_cov = plan_cover()
             // skan wstecz startuje od końca: gdy jest górna granica, trzeba by
             // przejść klucze ponad nią — wtedy wracamy do skanu + sortowania
-            if _ix_rev == 1 and _ix_hi_on == 1 { return 0 }
+            // UWAGA: wyjście musi wyczyścić _ix_ord — wcześniej zostawało 1, a exec
+            // na tej podstawie wyłączał sortowanie, więc `WHERE n BETWEEN 998 AND 999
+            // ORDER BY n DESC` zwracał wiersze w kolejności skanu (cicho zła kolejność)
+            if _ix_rev == 1 and _ix_hi_on == 1 {
+                _ix_ord = 0
+                _ix_rev = 0
+                _ix_cov = 0          // bez tego dalszy kod czytał kolumny w trybie
+                _ix_ocol = -2        // pokrywającym i wypisywał klucz zamiast rowidu
+                return 0
+            }
             if _ix_cov == 1 { _use_idx = 1; return 1 }
             if _ix_rev == 1 { _use_idx = plan_probe_rev() } else { _use_idx = plan_probe() }
             if _use_idx == 0 { _ix_ord = 0 }
@@ -1396,6 +1581,37 @@ fn row_matches() -> i64 {
             k = k + 1
             continue
         }
+        if op == 12 {                                 // NOT BETWEEN lo AND hi
+            // jedno porównanie, dwie granice: (x < lo) ALBO (x > hi)
+            if c != -1 and c != -2 and db.is_null(c) == 1 { return 0 }
+            ok = 0
+            if _wc_kind[k] == 2 {
+                if text_cmp(c, 0, 0, _wc_toff[k], _wc_tlen[k], 2, 0) != 0 { ok = 1 }
+                if ok == 0 {
+                    if text_cmp(c, 0, 0, _wc_toff[k + 1], _wc_tlen[k + 1], 4, 0) != 0 { ok = 1 }
+                }
+            } else {
+                load_col(c)
+                if _cval_isint == 1 and _wc_kind[k] == 0 and _wc_kind[k + 1] == 0 {
+                    if cmp_i(_cval_i, _wc_i[k], 2) == 1 { ok = 1 }
+                    if ok == 0 { if cmp_i(_cval_i, _wc_i[k + 1], 4) == 1 { ok = 1 } }
+                } else {
+                    blo = f64(_wc_i[k])
+                    if _wc_kind[k] == 1 { blo = _wc_f[k] }
+                    bhi = f64(_wc_i[k + 1])
+                    if _wc_kind[k + 1] == 1 { bhi = _wc_f[k + 1] }
+                    if _cval_f < blo { ok = 1 }
+                    if _cval_f > bhi { ok = 1 }
+                }
+            }
+            if ok == 0 { return 0 }
+            k = k + 2
+            continue
+        }
+        if op == 13 {                                 // drugi literał pary NOT BETWEEN
+            k = k + 1
+            continue
+        }
         if op == 10 or op == 11 {                     // [NOT] LIKE 'prefiks%'
             if c != -1 and c != -2 and db.is_null(c) == 1 { return 0 }
             m = like_col(c)
@@ -1490,7 +1706,69 @@ fn agg_reset_all() {
         _ag_cnt[i] = 0
         _ag_has[i] = 0
         _ag_int[i] = 1
+        _ag_tk[i] = 0
+        _ag_tc[i] = 0
+        _ag_tl[i] = 0
         i = i + 1
+    }
+}
+
+// min/max na kolumnie zadeklarowanej jako TEXT (albo „inny” typ): porządek wartości
+// jak w SQLite — liczba < TEXT < BLOB, a teksty/BLOB-y bajt po bajcie po CAŁEJ
+// wartości. Wartość trzymamy w buforze 16 kB na wpis projekcji; dłuższa → odmowa.
+fn ag_txt_upd(i: i64, col: i64) {
+    pc = mcol(col)
+    st = db.col_type(pc)
+    cls = 1
+    p = 0
+    l = 0
+    if st >= 12 {
+        p = db.col_bytes_raw(pc)
+        l = db.col_text_raw_len()
+        cls = 2
+        if db.col_is_blob(pc) == 1 { cls = 3 }
+    }
+    take = 0
+    c0 = 0
+    if _ag_has[i] == 0 {
+        take = 1
+    } else {
+        tc = _ag_tc[i]
+        if cls != tc {
+            if cls < tc { c0 = 0 - 1 } else { c0 = 1 }
+        } else if cls == 1 {
+            if _cval_f < _ag_min[i] { c0 = 0 - 1 }
+            if _cval_f > _ag_min[i] { c0 = 1 }
+        } else {
+            base = sys.slice_ptr(_ag_tb[0..262144]) + i * 16384
+            c0 = txt_cmp_raw(p, l, base, _ag_tl[i])
+        }
+        if _pj_kind[i] == 3 {
+            if c0 < 0 { take = 1 }
+        } else {
+            if c0 > 0 { take = 1 }
+        }
+    }
+    if take == 0 { return }
+    _ag_tc[i] = cls
+    _ag_has[i] = 1
+    _ag_int[i] = _cval_isint
+    _ag_min[i] = _cval_f
+    _ag_max[i] = _cval_f
+    _ag_tl[i] = 0
+    if cls >= 2 {
+        if l > 16384 {
+            _ag_tlong = 1
+            return
+        }
+        base = sys.slice_ptr(_ag_tb[0..262144]) + i * 16384
+        k = 0
+        loop k < l {
+            __mem_st8(base + k, __mem_ld8(p + k))
+            k = k + 1
+        }
+        _ag_tl[i] = l
+        _ag_tk[i] = 1
     }
 }
 
@@ -1503,17 +1781,26 @@ fn agg_add_all() {
         } else {
             if db.is_null(c) == 0 {
                 load_col(c)
+                if _pj_dst[i] == 1 {
+                    agsig_val(i, c)
+                    if agsig_seen() == 1 { i = i + 1; continue }
+                    if _ags_full == 1 { _agfull = 1 }
+                }
                 _ag_cnt[i] = _ag_cnt[i] + 1
-                if _cval_isint == 0 { _ag_int[i] = 0 }
-                _ag_sumi[i] = _ag_sumi[i] + _cval_i
-                _ag_sumf[i] = _ag_sumf[i] + _cval_f
-                if _ag_has[i] == 0 {
-                    _ag_min[i] = _cval_f
-                    _ag_max[i] = _cval_f
-                    _ag_has[i] = 1
+                if _pj_txt[i] == 1 {
+                    ag_txt_upd(i, c)
                 } else {
-                    if _cval_f < _ag_min[i] { _ag_min[i] = _cval_f }
-                    if _cval_f > _ag_max[i] { _ag_max[i] = _cval_f }
+                    if _cval_isint == 0 { _ag_int[i] = 0 }
+                    _ag_sumi[i] = _ag_sumi[i] + _cval_i
+                    _ag_sumf[i] = _ag_sumf[i] + _cval_f
+                    if _ag_has[i] == 0 {
+                        _ag_min[i] = _cval_f
+                        _ag_max[i] = _cval_f
+                        _ag_has[i] = 1
+                    } else {
+                        if _cval_f < _ag_min[i] { _ag_min[i] = _cval_f }
+                        if _cval_f > _ag_max[i] { _ag_max[i] = _cval_f }
+                    }
                 }
             }
         }
@@ -1562,6 +1849,16 @@ fn hv_ok_agg() -> i64 {
 }
 
 fn agg_print_one(i: i64) {
+    if _pj_txt[i] == 1 {
+        if _ag_has[i] == 0 { return }
+        if _ag_tc[i] == 1 {
+            if _ag_int[i] == 1 { wi(i64(_ag_min[i])) } else { wf6(_ag_min[i]) }
+            return
+        }
+        if _quiet == 1 { return }
+        sys.write(1, sys.slice_ptr(_ag_tb[0..262144]) + i * 16384, _ag_tl[i])
+        return
+    }
     k = _pj_kind[i]
     if k == 1 { wi(_ag_cnt[i]) }
     else if k == 2 {
@@ -1661,7 +1958,7 @@ fn key_of(col: i64) -> i64 {
         // Skrót z CAŁEJ wartości, nie z 512-bajtowego prefiksu: dwa teksty o wspólnym
         // początku (≥512 B) trafiały do jednej grupy GROUP BY. Bajty czytamy wskaźnikiem
         // do rekordu — jest aktualny, bo wołający dopiero co wczytał ten wiersz.
-        p = db.col_text_raw(col)
+        p = db.col_bytes_raw(col)
         n = db.col_text_raw_len()
         h = 1469598103934665603
         i = 0
@@ -1669,6 +1966,10 @@ fn key_of(col: i64) -> i64 {
             h = (h ^ __mem_ld8(p + i)) * 1099511628211
             i = i + 1
         }
+        // klasa wartości wchodzi do skrótu: TEXT 'abc' i BLOB X'616263' to w sqlite3
+        // DWIE różne wartości (mają różne typy serial), a nie jedna grupa
+        h = (h ^ (n + 3)) * 1099511628211
+        if db.col_is_blob(col) == 1 { h = (h ^ 999331) * 1099511628211 }
         return h
     }
     load_col(col)
@@ -1735,6 +2036,98 @@ fn dsig_seen() -> i64 {
     return 0
 }
 
+// ---- DISTINCT wewnątrz agregatu (count(DISTINCT x), sum(DISTINCT x)) ----
+// Zbiór „już widzianych wartości” jest GLOBALNY dla zapytania, a sygnatura zawiera
+// numer grupy (_ags_gid). Dzięki temu działa i przy grupowaniu haszem (grupy
+// przeplatane), i przy ścieżce sortowania — bez wymuszania jednej z nich, więc
+// kolejność wyników zostaje taka jak przed etapem 9. Limit: 524288 par
+// (grupa, wartość); po przekroczeniu zapytanie jest odrzucane kodem 46, żeby nie
+// policzyć cicho za mało.
+fn agsig_reset() {
+    _agsbase = sys.slice_ptr(_agst[0..8388608])
+    p = _agsbase
+    i = 0
+    loop i < 524288 {
+        __mem_st64(p + i * 16, 0)
+        __mem_st64(p + i * 16 + 8, 0)
+        i = i + 1
+    }
+    _ags_n = 0
+    _ags_full = 0
+    _ags_gid = 0
+}
+
+fn agsig_mix(x: i64) {
+    _agsx0 = (_agsx0 ^ (x + 1)) * 1099511628211
+    _agsx1 = _agsx1 * 1000003 + (x + 7919)
+}
+
+// sygnatura wartości kolumny `col` dla wpisu projekcji nr `pj` — numer wpisu
+// wchodzi do skrótu, żeby count(DISTINCT a), count(DISTINCT b) w jednym zapytaniu
+// nie myliły się nawzajem.
+fn agsig_val(pj: i64, col: i64) {
+    _agsx0 = 1469598103934665603 + pj * 2654435761
+    _agsx1 = 1442695040888963407 + pj * 40503
+    agsig_mix(pj)
+    agsig_mix(_ags_gid)
+    cc = mcol(col)
+    if cc < 0 {
+        agsig_mix(7)
+        agsig_mix(db.cur_rowid())
+        return
+    }
+    t = db.col_type(cc)
+    if t >= 12 {
+        // TEXT/BLOB: skrót z całej wartości (jak key_of), nie z 512-bajtowego prefiksu
+        if db.col_is_blob(cc) == 1 { agsig_mix(4) } else { agsig_mix(3) }
+        p = db.col_bytes_raw(cc)
+        l = db.col_text_raw_len()
+        agsig_mix(l)
+        k = 0
+        loop k < l {
+            agsig_mix(__mem_ld8(p + k))
+            k = k + 1
+        }
+        return
+    }
+    // liczba: 1 == 1.0 (sqlite3 traktuje je jako tę samą wartość w DISTINCT)
+    if _cval_isint == 1 {
+        agsig_mix(1)
+        agsig_mix(_cval_i)
+    } else if _cval_f == f64(_cval_i) {
+        agsig_mix(1)
+        agsig_mix(_cval_i)
+    } else {
+        agsig_mix(2)
+        agsig_mix(key_f64(_cval_f))
+    }
+}
+
+// 1 = wartość już była w tej grupie; 1 także przy przepełnieniu zbioru (wołający
+// przerwie zapytanie kodem 46, żeby nie policzyć cicho za mało)
+fn agsig_seen() -> i64 {
+    slot = (_agsx0 ^ (_agsx1 * 31)) % 524288
+    if slot < 0 { slot = 0 - slot }
+    i = 0
+    loop i < 524288 {
+        a = __mem_ld64(_agsbase + slot * 16)
+        b = __mem_ld64(_agsbase + slot * 16 + 8)
+        if a == 0 and b == 0 {
+            __mem_st64(_agsbase + slot * 16, _agsx0)
+            __mem_st64(_agsbase + slot * 16 + 8, _agsx1)
+            _ags_n = _ags_n + 1
+            if _ags_n >= 524288 { _ags_full = 1 }
+            return 0
+        }
+        if a == _agsx0 and b == _agsx1 { return 1 }
+        slot = slot + 1
+        if slot >= 524288 { slot = 0 }
+        i = i + 1
+    }
+    _ags_full = 1
+    return 1
+}
+
 fn row_sig() {
     _dsig0 = 1469598103934665603
     _dsig1 = 1
@@ -1785,8 +2178,18 @@ fn txt_cmp_raw(p1: i64, l1: i64, p2: i64, l2: i64) -> i64 {
     return 0
 }
 
+// Wskaźnik na arenę sortownika trzymamy w zmiennej: sys.slice_ptr() w każdym
+// porównaniu/zamianie to zauważalny koszt przy 200 tys. wpisów (srt_less jest
+// wołane O(n log n) razy).
+var _srtp: i64
+
+fn srt_base() -> i64 {
+    if _srtp == 0 { _srtp = sys.slice_ptr(_srt[0..8388608]) }
+    return _srtp
+}
+
 fn srt_swap(a: i64, b: i64) {
-    p = sys.slice_ptr(_srt[0..8388608])
+    p = srt_base()
     ka = __mem_ld64(p + a * 32)
     la = __mem_ld64(p + a * 32 + 8)
     va = __mem_ld64(p + a * 32 + 16)
@@ -1806,21 +2209,37 @@ fn srt_swap(a: i64, b: i64) {
 }
 
 fn srt_less(a: i64, b: i64) -> i64 {
-    p = sys.slice_ptr(_srt[0..8388608])
+    p = srt_base()
     ra = __mem_ld64(p + a * 32 + 24)
     rb = __mem_ld64(p + b * 32 + 24)
+    // klucz tekstowy: k1 = długość * 4 + klasa (0 NULL, 1 liczba, 2 TEXT, 3 BLOB)
+    // — ten sam porządek klas co w srt_key_less
+    c = 0
     if _srt_txt == 1 {
-        c = txt_cmp_raw(__mem_ld64(p + a * 32), __mem_ld64(p + a * 32 + 8), __mem_ld64(p + b * 32), __mem_ld64(p + b * 32 + 8))
-        if c > 0 { if _ob_desc == 1 { return 1 }; return 0 }
-        if c < 0 { if _ob_desc == 1 { return 0 }; return 1 }
+        ka = __mem_ld64(p + a * 32)
+        k1a = __mem_ld64(p + a * 32 + 8)
+        kb = __mem_ld64(p + b * 32)
+        k1b = __mem_ld64(p + b * 32 + 8)
+        ca = k1a % 4
+        cb = k1b % 4
+        if ca != cb {
+            if ca < cb { c = 0 - 1 } else { c = 1 }
+        } else if ca == 1 {
+            if ka > kb { c = 1 }
+            if ka < kb { c = 0 - 1 }
+        } else if ca == 2 or ca == 3 {
+            c = txt_cmp_raw(ka, k1a / 4, kb, k1b / 4)
+        }
     } else {
         ka = __mem_ld64(p + a * 32)
         kb = __mem_ld64(p + b * 32)
-        if ka > kb { if _ob_desc == 1 { return 1 }; return 0 }
-        if ka < kb { if _ob_desc == 1 { return 0 }; return 1 }
+        if ka > kb { c = 1 }
+        if ka < kb { c = 0 - 1 }
     }
-    // remis kluczy: rozstrzyga rowid rosnąco — inaczej kolejność wierszy o równych
-    // kluczach zależy od układu kopca (sqlite3 też wychodzi wtedy po rowid)
+    if c > 0 { if _ob_desc == 1 { return 1 }; return 0 }
+    if c < 0 { if _ob_desc == 1 { return 0 }; return 1 }
+    // remis kluczy: rowid z tą samą flagą kierunku co klucz (jak sqlite3)
+    if _ob_desc == 1 { if ra > rb { return 1 }; return 0 }
     if ra < rb { return 1 }
     return 0
 }
@@ -1844,22 +2263,41 @@ fn sift_up(i: i64) {
 }
 
 fn srt_store(i: i64, k0: i64, k1: i64, rec: i64, rowid: i64) {
-    p = sys.slice_ptr(_srt[0..8388608])
+    p = srt_base()
     __mem_st64(p + i * 32, k0)
     __mem_st64(p + i * 32 + 8, k1)
     __mem_st64(p + i * 32 + 16, rec)
     __mem_st64(p + i * 32 + 24, rowid)
 }
 
+// Klucz tekstowy niesie KLASĘ wartości w dwóch młodszych bitach długości:
+//   k1 = długość * 4 + klasa,  klasa: 0 = NULL, 1 = liczba, 2 = TEXT, 3 = BLOB.
+// Bez tego BLOB i TEXT porównywały się samymi bajtami i `ORDER BY cat` z BLOB-em
+// w kolumnie tekstowej dawał kolejność sprzeczną z sqlite3 (BLOB ma być PO tekście,
+// niezależnie od zawartości — to porządek klas wartości, nie bajtów).
 fn srt_key_less(k0: i64, k1: i64, k2: i64, k3: i64, r0: i64, r1: i64) -> i64 {
+    c = 0
     if _srt_txt == 1 {
-        c = txt_cmp_raw(k0, k1, k2, k3)
-        if c > 0 { if _ob_desc == 1 { return 1 }; return 0 }
-        if c < 0 { if _ob_desc == 1 { return 0 }; return 1 }
+        ca = k1 % 4
+        cb = k3 % 4
+        if ca != cb {
+            if ca < cb { c = 0 - 1 } else { c = 1 }
+        } else if ca == 1 {
+            // obie liczby: k0 to i64 albo key_f64 (porządek zachowany)
+            if k0 > k2 { c = 1 }
+            if k0 < k2 { c = 0 - 1 }
+        } else if ca == 2 or ca == 3 {
+            c = txt_cmp_raw(k0, k1 / 4, k2, k3 / 4)
+        }
     } else {
         if k0 > k2 { if _ob_desc == 1 { return 1 }; return 0 }
         if k0 < k2 { if _ob_desc == 1 { return 0 }; return 1 }
     }
+    if c > 0 { if _ob_desc == 1 { return 1 }; return 0 }
+    if c < 0 { if _ob_desc == 1 { return 0 }; return 1 }
+    // remis kluczy: sqlite3 dopisuje rowid do klucza Z TĄ SAMĄ flagą kierunku,
+    // więc przy DESC większy rowid idzie pierwszy (przy ASC mniejszy)
+    if _ob_desc == 1 { if r0 > r1 { return 1 }; return 0 }
     if r0 < r1 { return 1 }
     return 0
 }
@@ -1868,7 +2306,7 @@ fn srt_key_less(k0: i64, k1: i64, k2: i64, k3: i64, r0: i64, r1: i64) -> i64 {
 // `_topk` NAJLEPSZYCH wpisów (korzeń = najgorszy), więc pamięć i czas nie rosną
 // z liczbą wierszy, a sortowanie na końcu dotyczy już tylko `_topk` elementów.
 fn srt_push4(k0: i64, k1: i64, rec: i64, rowid: i64) {
-    p = sys.slice_ptr(_srt[0..8388608])
+    p = srt_base()
     if _topk <= 0 or _sn < _topk {
         if _sn >= 262144 { return }
         srt_store(_sn, k0, k1, rec, rowid)
@@ -1904,17 +2342,26 @@ fn srt_push(key: i64, rec: i64, rowid: i64) {
 fn srt_push_txt(col: i64, rec: i64, rowid: i64) {
     c = mcol(col)
     if c == -1 {
-        srt_push4(db.cur_rowid(), 0, rec, rowid)
+        srt_push4(db.cur_rowid(), 1, rec, rowid)
         return
     }
-    p = db.col_text_raw(c)
-    l = db.col_text_raw_len()
-    if l == 0 and db.col_type(c) != 0 {
-        // nie-tekst w kolumnie tekstowej: porządek liczbowy
+    tv = db.col_type(c)
+    if tv == 0 {
+        srt_push4(0, 0, rec, rowid)                  // NULL: klasa 0, pierwszy w ASC
+        return
+    }
+    if tv < 12 {
+        // nie-tekst w kolumnie tekstowej: porządek liczbowy, klasa 1
         load_col(c)
-        if _cval_isint == 1 { srt_push4(_cval_i, 0, rec, rowid) } else { srt_push4(key_f64(_cval_f), 0, rec, rowid) }
+        if _cval_isint == 1 { srt_push4(_cval_i, 1, rec, rowid) } else { srt_push4(key_f64(_cval_f), 1, rec, rowid) }
         return
     }
+    cls = 2
+    if db.col_is_blob(c) == 1 { cls = 3 }
+    // col_bytes_raw, nie col_text_raw: dla BLOB-a tylko ta ścieżka daje prawidłowy
+    // wskaźnik do wartości (col_text_raw kończył się segfaultem na BLOB-ie)
+    p = db.col_bytes_raw(c)
+    l = db.col_text_raw_len()
     if db.rec_overflowed() == 1 {
         if l + 1 > 4194304 - _srtk_used {
             // brak miejsca na kopię klucza — lepiej odmówić niż porównywać śmieci
@@ -1932,21 +2379,63 @@ fn srt_push_txt(col: i64, rec: i64, rowid: i64) {
         p = dst
         _srtk_used = _srtk_used + l + 1
     }
-    srt_push4(p, l, rec, rowid)
+    srt_push4(p, l * 4 + cls, rec, rowid)
 }
 
-fn heap_sort(n: i64) {
-    start = n / 2 - 1
-    loop start >= 0 {
-        sift(start, n)
-        start = start - 1
+// Sortowanie przez wstawianie dla krótkich zakresów (do 12 wpisów) — dla małych
+// N jest szybsze niż jakiekolwiek dzielenie.
+fn ins_sort(lo: i64, hi: i64) {
+    i = lo + 1
+    loop i <= hi {
+        j = i
+        loop j > lo {
+            if srt_less(j, j - 1) == 1 {
+                srt_swap(j, j - 1)
+                j = j - 1
+            } else { break }
+        }
+        i = i + 1
     }
-    e = n - 1
-    loop e > 0 {
-        srt_swap(0, e)
-        sift(0, e)
-        e = e - 1
+}
+
+// Quicksort z medianą z trzech i sortowaniem przez wstawianie dla ogonów.
+// Rekurencja idzie w ZAWSZE MNIEJSZĄ połowę, a większa jest obsługiwana pętlą,
+// więc głębokość stosu to O(log n), nawet przy danych „złośliwych”.
+// Wcześniej był kopiec: poprawny, ale ~2,5x wolniejszy (200 tys. wierszy: 0,35 s).
+fn qs_range(lo: i64, hi: i64) {
+    loop hi > lo {
+        n = hi - lo + 1
+        if n <= 12 {
+            ins_sort(lo, hi)
+            return
+        }
+        m = lo + n / 2
+        if srt_less(m, lo) == 1 { srt_swap(m, lo) }
+        if srt_less(hi, lo) == 1 { srt_swap(hi, lo) }
+        if srt_less(hi, m) == 1 { srt_swap(hi, m) }
+        srt_swap(m, hi)                  // mediana jako pivot na końcu zakresu
+        st = lo
+        i = lo
+        loop i < hi {
+            if srt_less(i, hi) == 1 {
+                srt_swap(i, st)
+                st = st + 1
+            }
+            i = i + 1
+        }
+        srt_swap(st, hi)
+        if st - lo < hi - st {
+            qs_range(lo, st - 1)
+            lo = st + 1
+        } else {
+            qs_range(st + 1, hi)
+            hi = st - 1
+        }
     }
+}
+
+fn qsort(n: i64) {
+    if n > 1 { qs_range(0, n - 1) }
 }
 
 // ---------- GROUP BY na tablicy mieszajacej ----------
@@ -2035,6 +2524,14 @@ fn h_add(slot: i64) {
             } else {
                 if db.is_null(c) == 0 {
                     load_col(c)
+                    if _pj_dst[i] == 1 {
+                        agsig_val(i, c)
+                        if agsig_seen() == 1 {
+                            i = i + 1
+                            continue
+                        }
+                        if _ags_full == 1 { _agfull = 1 }
+                    }
                     __mem_st64(b, __mem_ld64(b) + 1)
                     __mem_st64(b + 8, __mem_ld64(b + 8) + _cval_i)
                     __mem_st64(b + 16, ptr_f64(f64_ptr(__mem_ld64(b + 16)) + _cval_f))
@@ -2096,6 +2593,24 @@ fn h_print_group(slot: i64) {
 }
 
 // 1 = wynik wypisany, 0 = trzeba uzyc sciezki sortujacej
+// Klucz porządku dla ORDER BY <agregat>: wartość agregatu z danego slotu tablicy
+// mieszającej, zapisana jako i64 (liczby całkowite wprost, REAL przez key_f64 —
+// oba porządki są monotoniczne).
+fn agg_sort_key(slot: i64, j: i64) -> i64 {
+    b = ht_base(slot) + (4 + j * 6) * 8
+    cnt = __mem_ld64(b)
+    k = _ob_agg_kind
+    if k == 1 { return cnt }
+    if cnt == 0 { return 0 - 9223372036854775807 - 1 }     // NULL (np. avg z pustej grupy)
+    if k == 2 {
+        if __mem_ld64(b + 40) == 1 { return __mem_ld64(b + 8) }
+        return key_f64(f64_ptr(__mem_ld64(b + 16)))
+    }
+    if k == 3 { return key_f64(f64_ptr(__mem_ld64(b + 24))) }
+    if k == 4 { return key_f64(f64_ptr(__mem_ld64(b + 32))) }
+    return key_f64(f64_ptr(__mem_ld64(b + 16)) / f64(cnt))
+}
+
 fn group_hash() -> i64 {
     _hbase = sys.slice_ptr(_ght[0..917504])
     _HC = 4096
@@ -2134,24 +2649,63 @@ fn group_hash() -> i64 {
                 _h_ng = _h_ng + 1
                 if _h_ng > 2048 { return 0 }
             }
+            _ags_gid = s
             h_add(s)
         }
     }
+    if _ags_full == 1 { return 0 - 1 }
     _sn = 0
     _topk = 0
     _srt_txt = 0
+    // GROUP BY po kolumnie TEKSTOWEJ: kolejność grup to porządek leksykograficzny,
+    // a nie porządek skrótu FNV (klucz key_of). Wcześniej `GROUP BY cat ORDER BY cat`
+    // wypisywał cat50, cat51, ... zamiast cat0, cat1, cat10 — cicho zła kolejność.
+    gbtxt = 0
+    if _gb_col >= 0 { if db.schema_type(_gb_col) == 2 { gbtxt = 1 } }
+    if gbtxt == 1 { _srt_txt = 1 }
+    aord = 0
+    aj = 0
+    if _ob_agg_pj >= 0 {
+        // ORDER BY <agregat> wygrywa z porządkiem klucza grupy
+        aord = 1
+        aj = _h_amap[_ob_agg_pj]
+        if aj < 0 { return 0 - 2 }        // agregat spoza mapy (np. >4 agregatów)
+        _srt_txt = 0
+    }
     g = 0
     loop g < _HC {
         p = ht_base(g)
-        if __mem_ld64(p + 24) == 1 { srt_push(__mem_ld64(p), __mem_ld64(p + 8), __mem_ld64(p + 16)) }
+        if __mem_ld64(p + 24) == 1 {
+            grec = __mem_ld64(p + 8)
+            grow = __mem_ld64(p + 16)
+            if aord == 1 {
+                // k0 = wartość agregatu, k1 = slot (potrzebny do wypisu grupy)
+                srt_push4(agg_sort_key(g, aj), g, grec, grow)
+            } else if gbtxt == 1 {
+                use_pinned(grec, grow)
+                srt_push_txt(_gb_col, grec, grow)
+            } else {
+                srt_push(__mem_ld64(p), grec, grow)
+            }
+        }
         g = g + 1
     }
-    heap_sort(_sn)
+    qsort(_sn)
     pbuf = sys.slice_ptr(_srt[0..8388608])
     r = 0
     out = 0
     loop r < _sn {
-        slot = h_find(__mem_ld64(pbuf + r * 32))
+        if aord == 1 {
+            slot = __mem_ld64(pbuf + r * 32 + 8)
+        } else {
+            if gbtxt == 1 {
+                use_pinned(__mem_ld64(pbuf + r * 32 + 16), __mem_ld64(pbuf + r * 32 + 24))
+                k = key_of(_gb_col)
+            } else {
+                k = __mem_ld64(pbuf + r * 32)
+            }
+            slot = h_find(k)
+        }
         ok = 1
         if _hv_on == 1 { if hv_ok_hash(slot) == 0 { ok = 0 } }
         if ok == 1 {
@@ -2720,13 +3274,12 @@ pub fn run_query(src: i64, len: i64) -> i64 {
 fn exec_select() -> i64 {
     rc = parse()
     if rc != 0 {
-        if rc == 11 { wsay("ERR IN: oczekiwano listy literalow w nawiasach (max 16)\n"); return rc }
-        if rc == 12 { wsay("ERR LIKE: oczekiwano wzorca w apostrofach\n"); return rc }
-        if rc == 19 { wsay("ERR HAVING: oczekiwano <agregat> <op> <liczba> [AND ...] (tekst nieobslugiwany)\n"); return rc }
-        if rc == 13 {
-            wsay("ERR LIKE: obslugiwany tylko wzorzec 'prefiks%' albo dokladny tekst (bez _ i bez % w srodku)\n")
-            return rc
-        }
+        if rc == 41 { wsay("ERR IN: oczekiwano listy literalow w nawiasach (max 16)\n"); return rc }
+        if rc == 42 { wsay("ERR LIKE: oczekiwano wzorca w apostrofach\n"); return rc }
+        if rc == 44 { wsay("ERR HAVING: oczekiwano <agregat> <op> <liczba> [AND ...] (tekst nieobslugiwany)\n"); return rc }
+        if rc == 45 { wsay("ERR BETWEEN: oczekiwano <kol> BETWEEN <literał> AND <literał>; NOT BETWEEN nieobslugiwany (nie mamy OR)\n"); return rc }
+        if rc == 46 { wsay("ERR count(DISTINCT *): DISTINCT wymaga kolumny\n"); return rc }
+        if rc == 30 { wsay("ERR LIMIT: oczekiwano liczby calkowitej (LIMIT n [OFFSET m] albo LIMIT m, n)\n"); return rc }
         wsay("ERR parser "); wi(rc); wsay("\n"); return rc
     }
     // tabela
@@ -2735,8 +3288,24 @@ fn exec_select() -> i64 {
     if root < 0 { wsay("ERR brak tabeli\n"); return 20 }
     _sncol = db.load_schema()
     if resolve_all() != 0 { wsay("ERR nieznana kolumna\n"); return 21 }
+    // ORDER BY <numer> po `SELECT *` może wskazać kolumnę spoza tabeli
+    if _ob_pos > 0 and _ob_col >= 0 {
+        if _ob_col >= _sncol { wsay("ERR ORDER BY: numer pozycji poza projekcja\n"); return 52 }
+    }
+    // ORDER BY <agregat>: znajdź wpis projekcji z tym agregatem albo dopisz ukryty
+    if _ob_agg == 1 {
+        if _ob_agg_star == 0 and _ob_agg_col == -3 {
+            _ob_agg_col = resolve_col(_ob_agg_off, _ob_agg_len)
+            if _ob_agg_col == -4 { wsay("ERR ORDER BY: nieznana kolumna agregatu\n"); return 21 }
+        }
+        _ob_agg_pj = hv_slot(_ob_agg_kind, _ob_agg_col)
+        if _ob_agg_pj < 0 { wsay("ERR ORDER BY: za duzo wyrazen w projekcji\n"); return 50 }
+        // hv_slot ukrywa tylko wpis DOPISANY; agregat obecny w SELECT zostaje widoczny
+    }
     if _hv_on == 1 {
-        if hv_bind() != 0 { wsay("ERR HAVING: nieznana kolumna agregatu\n"); return 21 }
+        hvb = hv_bind()
+        if hvb == 2 { wsay("ERR HAVING: min/max na kolumnie tekstowej nieobslugiwany (HAVING porownuje z liczba)\n"); return 49 }
+        if hvb != 0 { wsay("ERR HAVING: nieznana kolumna agregatu\n"); return 21 }
     }
     if agg_types_ok() == 1 {
         wsay("ERR sum/min/max/avg na kolumnie tekstowej nieobslugiwany (liczylibysmy 0 zamiast wartosci)\n")
@@ -2752,6 +3321,7 @@ fn exec_select() -> i64 {
         i = i + 1
     }
     need_sort = 0
+    if _ob_agg_pj >= 0 and isagg == 0 { wsay("ERR ORDER BY po agregacie bez agregatu w SELECT\n"); return 51 }
     if isagg == 0 and _ob_col >= 0 { need_sort = 1 }
     if _ob_col == -1 { need_sort = 0 }
     // ORDER BY rowid/id DESC: skan tabeli idzie naturalnie ROSNĄCO, więc bez
@@ -2759,6 +3329,28 @@ fn exec_select() -> i64 {
     // `SELECT id, n FROM t WHERE n <> 999 ORDER BY id DESC LIMIT 4`)
     if _ob_col == -1 and _ob_desc == 1 { need_sort = 1 }
     if _ix_ord == 1 { need_sort = 0 }   // indeks już daje żądaną kolejność
+
+    // DISTINCT w agregacie: zbiór wartości jest per grupa, więc grupy muszą iść
+    // jedna po drugiej (sortowanie), a nie być mieszane haszem. Inicjalizacja
+    // bufora musi zdarzyć się przed pierwszym agg_reset_all().
+    _pj_hasdst = 0
+    _agfull = 0
+    _ag_tlong = 0
+    _pj_hastxt = 0
+    i = 0
+    loop i < _pj_n {
+        if _pj_dst[i] == 1 { _pj_hasdst = 1 }
+        _pj_txt[i] = 0
+        if _pj_col[i] >= 0 and (_pj_kind[i] == 3 or _pj_kind[i] == 4) {
+            // min/max na kolumnie tekstowej (albo „innego” typu): wartości, nie liczby
+            if db.schema_type(_pj_col[i]) >= 2 {
+                _pj_txt[i] = 1
+                _pj_hastxt = 1
+            }
+        }
+        i = i + 1
+    }
+    if _pj_hasdst == 1 { agsig_reset() }
 
     if _gb_on == 1 {
         if resolve_group() != 0 { wsay("ERR zla kolumna GROUP BY\n"); return 23 }
@@ -2770,18 +3362,36 @@ fn exec_select() -> i64 {
             i = i + 1
         }
         if bad == 1 { wsay("ERR kolumna spoza GROUP BY\n"); return 25 }
-        if group_hash() == 1 { return 0 }
+        gh = 0
+        if _pj_hastxt == 0 { gh = group_hash() }
+        if gh == 0 - 2 { wsay("ERR ORDER BY po agregacie: agregat spoza limitu 4 na zapytanie\n"); return 50 }
+        if gh < 0 { wsay("ERR DISTINCT w agregacie: za duzo roznych par (grupa, wartosc) — limit 524288\n"); return 46 }
+        if gh == 1 { return 0 }
         // wariant zapasowy: sortujemy po kluczu grupy i agregujemy grupa po grupie
         _sn = 0
         _topk = 0
         _srt_txt = 0
+        if _ob_agg_pj >= 0 {
+            wsay("ERR ORDER BY po agregacie: nieobslugiwane w wariancie sortujacym (ponad 2048 grup albo min/max po tekscie)\n")
+            return 50
+        }
+        // Grupy sortujemy po WARTOŚCI klucza: dla kolumny tekstowej leksykograficznie
+        // (srt_push_txt), więc `GROUP BY cat … ORDER BY cat` ma porządek jak w sqlite3.
+        // Granice grup rozpoznajemy po skrócie key_of — ten sam tekst daje ten sam
+        // skrót, a sortowanie i tak ustawia grupy obok siebie.
+        fbt = 0
+        if _gb_col >= 0 { if db.schema_type(_gb_col) != 0 and db.schema_type(_gb_col) != 1 { fbt = 1 } }
+        if fbt == 1 { _srt_txt = 1 }
         rowid_range()
         scan_begin()
         loop scan_next() == 1 {
             if scan_done() == 1 { break }
-            if row_matches() == 1 { srt_push(key_of(_gb_col), db.pin_rec(), db.cur_rowid()) }
+            if row_matches() == 1 {
+                if fbt == 1 { srt_push_txt(_gb_col, db.pin_rec(), db.cur_rowid()) }
+                else { srt_push(key_of(_gb_col), db.pin_rec(), db.cur_rowid()) }
+            }
         }
-        heap_sort(_sn)
+        qsort(_sn)
         pbuf = sys.slice_ptr(_srt[0..8388608])
         r = 0
         have = 0
@@ -2791,7 +3401,8 @@ fn exec_select() -> i64 {
         ngroups = 0
         out = 0
         loop r < _sn {
-            k = __mem_ld64(pbuf + r * 32)
+            use_pinned(__mem_ld64(pbuf + r * 32 + 16), __mem_ld64(pbuf + r * 32 + 24))
+            if fbt == 1 { k = key_of(_gb_col) } else { k = __mem_ld64(pbuf + r * 32) }
             if have == 0 or k != curkey {
                 if have == 1 {
                     ok = 1
@@ -2808,15 +3419,20 @@ fn exec_select() -> i64 {
                     if _lim >= 0 and out >= _lim { break }
                 }
                 agg_reset_all()
+                _ags_gid = ngroups
                 curkey = k
                 frec = __mem_ld64(pbuf + r * 32 + 16)
                 frow = __mem_ld64(pbuf + r * 32 + 24)
                 have = 1
             }
+            // print_group() poprzedniej grupy przestawia wczytany rekord, więc
+            // wiersz bieżący trzeba wczytać PONOWNIE przed agregacją
             use_pinned(__mem_ld64(pbuf + r * 32 + 16), __mem_ld64(pbuf + r * 32 + 24))
             agg_add_all()
             r = r + 1
         }
+        if _ag_tlong == 1 { wsay("ERR min/max: tekst dluzszy niz 16 kB nieobslugiwany\n"); return 48 }
+        if _ags_full == 1 { wsay("ERR DISTINCT w agregacie: za duzo roznych wartosci w grupie (limit 524288)\n"); return 46 }
         if have == 1 {
             ok = 1
             if _hv_on == 1 { if hv_ok_agg() == 0 { ok = 0 } }
@@ -2849,6 +3465,8 @@ fn exec_select() -> i64 {
             if scan_done() == 1 { break }
             if row_matches() == 1 { agg_add_all() }
         }
+        if _ag_tlong == 1 { wsay("ERR min/max: tekst dluzszy niz 16 kB nieobslugiwany\n"); return 48 }
+        if _ags_full == 1 { wsay("ERR DISTINCT w agregacie: za duzo roznych wartosci w grupie (limit 524288)\n"); return 46 }
         if _hv_on == 1 { if hv_ok_agg() == 0 { _res_rows = 0; return 0 } }
         if _lim == 0 or _off > 0 {
             // LIMIT 0 / OFFSET przy jednym wierszu agregatu — nie ma czego wypisać
@@ -2931,7 +3549,7 @@ fn exec_select() -> i64 {
             wsay("ERR za duzo tekstu z rekordow dluzszych niz strona do posortowania naraz\n")
             return 27
         }
-        heap_sort(_sn)
+        qsort(_sn)
         r = 0
         out = 0
         skip = _off

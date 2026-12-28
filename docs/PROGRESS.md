@@ -1497,3 +1497,224 @@ z rekordami w stronach overflow).
 - kolejność grup przy `GROUP BY` po kolumnie **tekstowej** to porządek skrótu, więc
   `HAVING … LIMIT n` po tekście daje inny podzbiór grup niż sqlite3 (dla kolumn
   liczbowych — zgodny). To ograniczenie sprzed etapu 8, opisane w `SQL-SUBSET.md`.
+
+## Etap 9 — pełny `LIKE`, `BETWEEN`, `DISTINCT` w agregacie, `LIMIT -1`
+
+Sonda na `bench.db` (20 zapytań, `build/sqlsh` vs `sqlite3`) pokazała cztery realne
+braki i dwa podejrzane zachowania. Wszystkie cztery braki są zamknięte.
+
+### `LIKE`: koniec z „tylko `prefiks%`”
+
+Wcześniej `_` i `%` w środku wzorca kończyły się odmową, więc `LIKE 'c%t1%'` czy
+`LIKE '%at12'` były nieużywalne. Teraz działa klasyczny matcher zachłanny
+z nawrotem do ostatniego `%` (`like_match`), więc `%` i `_` mogą stać w dowolnym
+miejscu, także kilka razy. `_` to dokładnie **jeden bajt** (a `sqlite3` liczy znaki
+UTF-8 — dla wzorca ze `_` i tekstu ASCII wynik jest ten sam). ASCII bez różnicy
+wielkości liter, `ESCAPE` nieobsługiwany, `BLOB` nie pasuje. Wzorce nie używają
+indeksu (`idx_bounds` obsługuje tylko klucze całkowite) — `LIKE 'cat1%'` na 200 tys.
+wierszy to 34 ms.
+
+### `BETWEEN`
+
+`kol BETWEEN a AND b` to `>= a AND <= b` — zajmuje dwa wpisy warunku (`_wc_op` 5 i 3),
+a każdy wpis dostaje nazwę kolumny, bo `resolve_all()` rozwiązuje nazwy per wpis
+(pierwsza wersja tego nie robiła i całe zapytanie kończyło się `ERR nieznana kolumna`).
+`NOT BETWEEN` (i `NOT LIKE`) to alternatywa, a `WHERE` mamy tylko w koniunkcji —
+jawne `ERR` (kod 45) zamiast policzenia połowy warunku.
+
+### `count(DISTINCT x)` i `sum(DISTINCT x)`
+
+Wcześniej `DISTINCT` wewnątrz agregatu kończył się `ERR parser 4`. Teraz:
+
+- `min/max/avg` z `DISTINCT` to to samo co bez `DISTINCT` (tak samo w `sqlite3`), więc
+  `DISTINCT` jest tam po prostu ignorowane; `count(DISTINCT *)` → jawne `ERR`;
+- zbiór „już widzianych wartości” jest **jeden na zapytanie**, a sygnatura 128-bit
+  zawiera **numer grupy** (`_ags_gid`) i numer wpisu projekcji — dzięki temu działa
+  i przy grupowaniu haszem (grupy przeplatane), i w wariancie sortującym, bez
+  wymuszania którejkolwiek ścieżki (pierwsza wersja czyściła zbiór na granicy grup,
+  ale to zmuszało do sortowania i gubiło kolejność `ORDER BY`);
+- wartości liczbowe: `1` i `1.0` to ta sama wartość (jak w SQL), teksty są haszowane
+  po **całej** wartości, nie po 512-bajtowym prefiksie;
+- limit 524288 par (grupa, wartość) — powyżej jawne `ERR` (kod 46), nie cicha bzdura.
+
+### `LIMIT -1` i mylące komunikaty
+
+`LIMIT -1 OFFSET 3` dawał `ERR LIKE: obslugiwany tylko wzorzec 'prefiks%'...` — kod
+błędu `13` był **współdzielony** przez parser `LIMIT` i parser `LIKE`, więc komunikat
+pochodził z innego zapytania (bufor `_perr_msg`). Kody są rozdzielone (`LIKE` 42/43,
+`IN` 41, `HAVING` 44, `BETWEEN` 45, `LIMIT` 30), a `LIMIT -1` znaczy teraz
+„bez limitu”, jak w `sqlite3`.
+
+### Przy okazji: cicho zła kolejność grup po tekście
+
+Test `GROUP BY cat ORDER BY cat` zwracał `cat50, cat51, cat52, …` zamiast
+`cat0, cat1, cat10, …` — grupy sortowały się po skrócie FNV klucza grupy, nie
+leksykograficznie. To nie był błąd etapu 9, tylko stary błąd, który wyszedł przy
+porównywaniu wyników „linia w linię” (dotąd `make check` porównywał multizbiór
+i tego nie widział). Teraz:
+
+- wariant główny (`group_hash`) sortuje grupy po **tekście** (`srt_push_txt`,
+  `_srt_txt`), z `ASC`/`DESC` i `LIMIT/OFFSET`;
+- wariant zapasowy (ponad 2048 grup) grupuje po skrócie, więc `GROUP BY <tekst>`
+  + `ORDER BY <ten tekst>` **odmawia** (kod 47) zamiast podać złą kolejność;
+- `make check` ma nową listę `STRICT_ORDER` — dla tych zapytań porównuje wynik
+  wiersz po wierszu, nie jako multizbiór, więc ta klasa błędu nie przejdzie po cichu.
+
+### Testy
+
+`make check` — **67/67** (19 nowych: 5× `LIKE` ze `_`/`%` w środku i wielkością liter,
+4× `BETWEEN` (liczby, tekst, `AND` z innym warunkiem), 8× `DISTINCT` w agregacie
+(w tym `GROUP BY` + `HAVING`), `LIMIT -1`, kolejność grup po tekście + 2 jawne odmowy).
+`check-overflow` 22/22, `check-refuse` 11/11, `check-page` 7/7, bateria 13/13 bez zmian.
+Czasy na `bench.db` (200 tys. wierszy): `GROUP BY cat` 41 ms, `count(DISTINCT n)`
+w grupach 72 ms, `LIKE 'c%t1%'` 34 ms.
+
+### Czego `DISTINCT` w agregacie nie robi
+
+- rozstrzyga odciskiem 128-bit, nie porównaniem bajt w bajt (kolizja teoretyczna, 2^-128);
+- limit 524288 par (grupa, wartość) — przy szerszym `DISTINCT` jawne `ERR`;
+- `count(DISTINCT * )`, `avg(DISTINCT …)` z tekstem, `DISTINCT` + `ORDER BY` po
+  agregacie — nadal poza zakresem (jawne `ERR` albo brak takiej konstrukcji w parserze).
+
+## Etap 10 — `min`/`max` po tekście, kolejność `BLOB` vs `TEXT`
+
+Trzy ciche błędy w jednym miejscu: porządek wartości i tożsamość wartości
+w `GROUP BY`/`DISTINCT`. Wszystkie trzy były w kodzie od etapu 6/7 i żaden nie
+wychodził w `make check`, bo testy porównywały multizbiór i nie mieszały typów.
+
+### `BLOB` sortowany jak tekst (cicho zła kolejność)
+
+`ORDER BY cat` w kolumnie tekstowej z BLOB-ami dawał porządek **samych bajtów**.
+W sqlite3 to nie tak: `BLOB` jest zawsze **po** `TEXT`, niezależnie od zawartości
+(porządek klas wartości: `NULL` < liczba < `TEXT` < `BLOB`). Na bazie
+`'zzz', X'616263', 'abc', X'41', 'AAA', X'7a7a7a'` wychodziło
+`4|A 5|AAA 2|abc 3|abc 6|zzz 1|zzz` zamiast `5|AAA 3|abc 1|zzz 4|A 2|abc 6|zzz`.
+
+Naprawa: klucz sortowania niesie **klasę** w dwóch młodszych bitach długości
+(`k1 = długość * 4 + klasa`), a oba komparatory (`srt_less` dla kopca i
+`srt_key_less` dla top-N) porównują najpierw klasę, potem wartość. Przy okazji:
+kolumna tekstowa może trzymać `NULL` (klasa 0) i liczby (klasa 1 — porównywane
+liczbowo), więc `srt_push_txt` rozgałęzia się po typie serial wartości.
+
+Drugi błąd tej samej rodziny: `key_of()` liczyło skrót klucza grupy przez
+`col_text_raw()`, a ta funkcja dla BLOB-a zwraca **wskaźnik 0 i długość 0** —
+więc wszystkie BLOB-y w kolumnie wpadały do JEDNEJ grupy (`GROUP BY cat` na dwóch
+BLOB-ach `X'41'`, `X'42'` dawało jedną grupę zamiast dwóch). Teraz bajty idą przez
+`col_bytes_raw()`, a klasa wchodzi do skrótu, więc `TEXT 'abc'` i `BLOB X'616263'`
+to dwie różne wartości — jak w sqlite3.
+
+### `min`/`max` na kolumnie tekstowej
+
+Wcześniej jawna odmowa („liczylibyśmy 0 zamiast wartości”). Teraz liczymy
+prawdziwy porządek wartości: klasa, potem bajty po całej wartości (`txt_cmp_raw`).
+Wartość trzymana w buforze 16 kB na wpis projekcji; dłuższa → jawne `ERR` (kod 48).
+`sum`/`avg` po tekście nadal odmawiane, `min(cat)` w `HAVING` też (kod 49) —
+`HAVING` porównuje agregat z **liczbą**.
+
+Wybór ścieżki: przy `min`/`max` na tekście **nie** używamy tablicy mieszającej
+(w slocie 6×i64 na agregat nie ma miejsca na wartość tekstową), więc zapytanie idzie
+wariantem sortującym: 0,41 s vs 0,03 s dla `GROUP BY cat` na 200 tys. wierszy.
+Poprawność ta sama, różnica tylko w czasie.
+
+Przy okazji wyszedł błąd w wariancie sortującym: po przeniesieniu `use_pinned()`
+przed sprawdzenie granicy grupy `print_group()` poprzedniej grupy przestawiał
+wczytany rekord i agregacja czytała **cudzy wiersz** (`cat0|cat0, cat1|cat0,
+cat10|cat1` — przesunięcie o jedną grupę). Teraz wiersz jest wczytywany ponownie
+przed `agg_add_all()`.
+
+I trzeci: wariant sortujący przy `GROUP BY <tekst> ORDER BY <tekst>` **odmawiał**
+(kod 47) — teraz sortuje grupy po wartości (`srt_push_txt`), a granice grup
+rozpoznaje po skrócie `key_of`, więc ograniczenie zniknęło.
+
+### Testy
+
+`make check` — **75/75** (8 nowych: `min`/`max` po tekście bez grupowania, w grupach
+po liczbie i po tekście, `count(DISTINCT cat)` + `min`/`max` razem, oraz 3 jawne
+odmowy: `sum(cat)`, `avg(cat)`, `min(cat)` w `HAVING`). `make check-overflow` —
+**25/25** (3 nowe: `ORDER BY cat` z BLOB-em w bazie z rekordami 100 kB,
+`count(DISTINCT cat)` z tekstem i BLOB-em o wspólnych bajtach, `GROUP BY` po nich).
+Reszta baterii bez zmian (refuse 11/11, page 7/7, tx/ins/dml/del/sys/index/mass OK).
+
+### Czego nadal nie ma
+
+- `min`/`max` po tekście dłuższym niż 16 kB → `ERR` (kod 48),
+- `min`/`max` po tekście w `HAVING` → `ERR` (kod 49),
+- `sum`/`avg` po tekście → `ERR` (bez zmian),
+- tekst w kolumnie o powinowactwie liczbowym nadal czytamy jak liczbę (`load_col`
+  dispatch po typie zadeklarowanym) — to osobny temat, nie ruszany w tym etapie.
+
+## Etap 11 — `NOT BETWEEN`, `LIKE … ESCAPE`, `ORDER BY <numer>` / `<agregat>`, szybszy sorter
+
+Pięć funkcjonalności z kolejki plus dwa ciche błędy, które wyszły przy testowaniu
+`ORDER BY` — oba dawały zły wynik bez żadnego komunikatu.
+
+### `NOT BETWEEN`
+
+W etapie 9 świadomie odmawialiśmy: `NOT BETWEEN` to alternatywa (`x < lo` ALBO
+`x > hi`), a `WHERE` mamy tylko w koniunkcji. Okazuje się, że alternatywa jest
+*w środku jednego warunku*, nie między warunkami — więc wystarczy trzymać go jako
+parę wpisów (op 12 = dolna granica, op 13 = górna) i ocenić obie granice przy
+jednym porównaniu. Zakresy (`idx_bounds`) nadal korzystają tylko z wpisów `>=`/`<=`,
+więc `NOT BETWEEN` idzie skanem — poprawność przed optymalizacją.
+
+### `LIKE … ESCAPE 'c'`
+
+Matcher dostał piąty argument: znak ESCAPE. Znak po nim traci znaczenie wieloznaku
+(`'cat!_1' ESCAPE '!'` szuka literalnego `_`), a `ESCAPE` musi mieć **dokładnie
+jeden znak** (dłuższy → jawne `ERR`, kod 43). Wzorzec kończący się znakiem ESCAPE
+nie pasuje do niczego.
+
+### `ORDER BY <numer>` i `ORDER BY <agregat>`
+
+- `ORDER BY 2 DESC` — numer pozycji w projekcji (przy `SELECT *` numer oznacza
+  kolumnę tabeli). Numer spoza projekcji → jawne `ERR`.
+- `ORDER BY count(*) DESC`, `ORDER BY sum(n)`, `ORDER BY avg(val)` — porządek
+  **grup** po wartości agregatu. Agregatu nie musi być w `SELECT` (dopisujemy ukryty
+  wpis, ta sama maszyneria co `HAVING`). Realizacja: tablica mieszająca zbiera grupy
+  ponownie z kluczem = wartość agregatu (`agg_sort_key`: `count` wprost, `sum`/`min`/
+  `max`/`avg` przez `key_f64`, więc porządek jest monotoniczny), slot grupy jedzie
+  w polu `k1` wpisu sortownika. `LIMIT/OFFSET` i `HAVING` działają bez zmian.
+  Odmowy: agregat spoza limitu 4 (kod 50), wariant sortujący — ponad 2048 grup albo
+  `min/max` po tekście (50), `ORDER BY <agregat>` bez agregatu w `SELECT` (51).
+
+### Dwa ciche błędy w `ORDER BY` (starsze niż etap 11)
+
+1. **`ORDER BY <kolumna z indeksem> DESC` z górną granicą zakresu.** Gdy plan
+   odrzucał skan wstecz indeksu, `plan_index()` wychodził wcześnie **nie czyszcząc**
+   `_ix_ord`, `_ix_cov` i `_ix_ocol`. Exec widział `_ix_ord == 1` i wyłączał
+   sortowanie (wynik w kolejności skanu — zła kolejność), a tryb „pokrywający”
+   kazał wypisywać klucz indeksu zamiast rowidu
+   (`WHERE n = 999 ORDER BY n DESC` dawało `999|999` zamiast `2927|999`).
+2. **Remisy kluczy przy `DESC`.** Rozstrzygaliśmy je zawsze rowidem rosnąco, a
+   `sqlite3` dopisuje rowid do klucza **z tą samą flagą kierunku**. Teraz przy
+   `DESC` większy rowid idzie pierwszy — dzięki temu `ORDER BY n DESC LIMIT 3`
+   zwraca ten sam podzbiór wierszy co `sqlite3` przy remisach. (Przy `LIMIT`
+   przecinającym remis nadal mogą wyjść inne wiersze, gdy sqlite3 wybierze inny
+   plan — kolejność remisów jest w SQL nieokreślona; nasza jest deterministyczna.)
+
+### Szybszy sorter
+
+Kopiec zastąpiony quicksortem: mediana z trzech jako pivot, sortowanie przez
+wstawianie dla zakresów ≤12 wpisów, rekurencja **zawsze w mniejszą połowę**
+(głębokość stosu O(log n), brak ryzyka przy danych „złośliwych”). Wskaźnik na arenę
+sortownika jest cache'owany (`srt_base()`), bo `sys.slice_ptr()` w każdym porównaniu
+to realny koszt przy 200 tys. wpisach. Kopiec został tam, gdzie jest lepszy:
+`LIMIT` + `ORDER BY` → kopiec top-N o rozmiarze `LIMIT`.
+
+Czasy na `bench.db` (200 tys. wierszy): pełne `ORDER BY val` 0,35 → **0,30 s**,
+`ORDER BY cat` 0,52 → **0,37 s**, `ORDER BY n DESC` 0,114 s (ścieżka indeksu).
+
+### Testy
+
+`make check` — **89/89** (14 nowych: 3× `NOT BETWEEN`, 3× `LIKE … ESCAPE`,
+2× `ORDER BY <numer>`, 5× `ORDER BY <agregat>` w różnych wariantach, 2 strict-order
+na `DESC` z zakresem, 2 jawne odmowy: `ESCAPE` dłuższy niż znak i numer spoza
+projekcji). Reszta bez zmian: `check-overflow` 25/25, `check-refuse` 11/11,
+`check-page` 7/7, tx/ins/dml/del/sys/index/mass/names/real/sqlite OK.
+
+### Czego nadal nie ma
+
+- `ORDER BY a, b` (wiele kolumn) — klucz sortownika ma dwa pola, z czego w trybie
+  tekstowym oba są zajęte (wskaźnik + długość/klasa),
+- `ORDER BY <agregat>` w wariancie sortującym (ponad 2048 grup, `min/max` po tekście),
+- `ESCAPE` wieloznakowy (w `sqlite3` też jest błędem, więc to nie brak, tylko zgodność).

@@ -3,11 +3,16 @@
 Pliki:
 
 - `stratasql-od-main.patch` — **pełny diff względem aktualnego `main` z GitHuba**
-  (`5149871`, po `git fetch origin main`): **37 plików, +6096 / −317**, zero usunięć
-  plików. Sprawdzone: nałożony (`git apply`) na świeży `origin/main` daje drzewo
+  (`eca92aa` = „Etap 5–8: …”, po `git fetch origin main`): **8 plików, +1230 / −157**,
+  zero usunięć. To **etapy 9–11** (pełny `LIKE`/`BETWEEN`/`DISTINCT` w agregacie,
+  `min`/`max` po tekście i porządek `BLOB` vs `TEXT`, `NOT BETWEEN`/`LIKE … ESCAPE`/
+  `ORDER BY <numer>`/`<agregat>`, quicksort) — reszta etapów 5–8 jest już w `main`.
+  Sprawdzone: nałożony (`git apply`) na świeży `origin/main` daje drzewo
   **identyczne bit w bit** z naszym `HEAD` — `git write-tree` po obu stronach daje
   ten sam hash (procedura: `git worktree add --detach /tmp/w origin/main`,
   `git apply …`, `git add -Af`, `git write-tree`).
+  Nakładanie: `git pull --rebase` (jeśli Twoja gałąź stoi na starszym `main`) albo
+  `git apply export/stratasql-od-main.patch` na `main` = `eca92aa`, potem commit.
 
 - `stratasql-etap8.patch` — pełny diff **etapów 5–8** względem `75fffab` („new")
   w repozytorium StrataSQL: **45 plików, +9955 / −230** (etap 8 dokłada `HAVING`

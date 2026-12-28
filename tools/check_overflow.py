@@ -36,10 +36,14 @@ QUERIES = [
     ("SELECT cat FROM t WHERE id = 305", False),     # BLOB
     ("SELECT val, n FROM t WHERE n = 7", True),
     # sortowanie rekordów z overflow: klucz tekstowy kopiowany do areny, wiersz
-    # wczytywany ponownie po rowid. BLOB (wiersz 305) poza porównaniem — kolejność
-    # BLOB vs TEXT w naszym sortowaniu nie zgadza się z sqlite3 (znane ograniczenie).
-    ("SELECT id FROM t WHERE id <> 305 ORDER BY cat", False),
-    ("SELECT id FROM t WHERE id <> 305 ORDER BY cat DESC LIMIT 3", False),
+    # wczytywany ponownie po rowid. Od etapu 10 klucz niesie KLASĘ wartości, więc
+    # BLOB (wiersz 305) sortuje się PO tekście — tak jak w sqlite3.
+    ("SELECT id FROM t ORDER BY cat", False),
+    ("SELECT id FROM t ORDER BY cat DESC LIMIT 3", False),
+    ("SELECT id, cat FROM t WHERE id >= 300 ORDER BY cat", False),
+    # etap 10: DISTINCT i GROUP BY rozróżniają TEXT od BLOB-a o tych samych bajtach
+    ("SELECT count(DISTINCT cat) FROM t", False),
+    ("SELECT cat, count(*) FROM t WHERE id >= 300 GROUP BY cat", True),
     # GROUP BY po kolumnie w tabeli z długimi rekordami (bez HAVING/LIMIT — te
     # jeszcze nieobsługiwane, sprawdzane osobno w check_refuse)
     ("SELECT count(*), min(n), max(n), sum(n) FROM t WHERE id > 300", False),

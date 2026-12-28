@@ -131,4 +131,109 @@ q50 = "SELECT cat, max(cat) FROM t GROUP BY cat"
 run1(q48[0..q48.len])
 run1(q49[0..q49.len])
 run1(q50[0..q50.len])
+// ---- etap 9: pełny LIKE (% i _ w środku), BETWEEN, DISTINCT w agregacie,
+//              LIMIT -1, kolejność grup po tekście ----
+q51 = "SELECT count(*) FROM t WHERE cat LIKE 'cat1_0'"
+q52 = "SELECT count(*) FROM t WHERE cat LIKE '%at12'"
+q53 = "SELECT count(*) FROM t WHERE cat LIKE 'c%t1%'"
+q54 = "SELECT count(*) FROM t WHERE cat LIKE '%'"
+q55 = "SELECT count(*) FROM t WHERE cat LIKE 'CAT9%'"
+q56 = "SELECT count(*) FROM t WHERE n BETWEEN 995 AND 999"
+q57 = "SELECT id FROM t WHERE n BETWEEN 999 AND 1000 ORDER BY id LIMIT 3"
+q58 = "SELECT count(*) FROM t WHERE cat BETWEEN 'cat1' AND 'cat2'"
+q59 = "SELECT count(DISTINCT cat) FROM t"
+q60 = "SELECT sum(DISTINCT n), count(DISTINCT n) FROM t"
+q61 = "SELECT count(*), count(DISTINCT cat), count(DISTINCT n) FROM t"
+q62 = "SELECT count(DISTINCT val) FROM t WHERE n >= 995"
+q63 = "SELECT cat, count(DISTINCT n) FROM t GROUP BY cat ORDER BY cat LIMIT 5"
+q64 = "SELECT cat, sum(DISTINCT n) FROM t GROUP BY cat HAVING count(*) > 2222 ORDER BY cat DESC LIMIT 3"
+q65 = "SELECT id FROM t ORDER BY id LIMIT -1 OFFSET 199997"
+q66 = "SELECT cat, count(*) FROM t GROUP BY cat ORDER BY cat LIMIT 3 OFFSET 87"
+run1(q51[0..q51.len])
+run1(q52[0..q52.len])
+run1(q53[0..q53.len])
+run1(q54[0..q54.len])
+run1(q55[0..q55.len])
+run1(q56[0..q56.len])
+run1(q57[0..q57.len])
+run1(q58[0..q58.len])
+run1(q59[0..q59.len])
+run1(q60[0..q60.len])
+run1(q61[0..q61.len])
+run1(q62[0..q62.len])
+run1(q63[0..q63.len])
+run1(q64[0..q64.len])
+run1(q65[0..q65.len])
+run1(q66[0..q66.len])
+q67 = "SELECT count(*) FROM t WHERE n >= 995 AND n BETWEEN 996 AND 997"
+q68 = "SELECT cat, count(DISTINCT n) FROM t GROUP BY cat"
+q69 = "SELECT cat, sum(DISTINCT n) FROM t GROUP BY cat HAVING count(*) > 2222"
+run1(q67[0..q67.len])
+run1(q68[0..q68.len])
+run1(q69[0..q69.len])
+// etap 9: jawne odmowy (NOT BETWEEN bez OR, DISTINCT bez kolumny)
+q70 = "SELECT count(*) FROM t WHERE n NOT BETWEEN 1 AND 990"
+q71 = "SELECT count(DISTINCT *) FROM t"
+run1(q70[0..q70.len])
+run1(q71[0..q71.len])
+// ---- etap 10: min/max na kolumnie TEKSTOWEJ (liczba < TEXT < BLOB) ----
+q72 = "SELECT min(cat), max(cat) FROM t"
+q73 = "SELECT min(cat) FROM t"
+q74 = "SELECT max(cat) FROM t"
+q75 = "SELECT cat, max(cat) FROM t GROUP BY cat"
+q76 = "SELECT cat, min(cat) FROM t GROUP BY cat ORDER BY cat LIMIT 3"
+q77 = "SELECT n, min(cat), max(cat), count(*) FROM t GROUP BY n ORDER BY n LIMIT 4"
+q78 = "SELECT count(DISTINCT cat), min(cat), max(cat) FROM t WHERE n >= 900"
+q79 = "SELECT min(cat), sum(n) FROM t WHERE n BETWEEN 900 AND 950"
+// jawne odmowy: sum/avg po tekście oraz min(cat) w HAVING (porównanie z liczbą)
+q80 = "SELECT sum(cat) FROM t"
+q81 = "SELECT avg(cat) FROM t"
+q82 = "SELECT cat FROM t GROUP BY cat HAVING min(cat) > 5"
+run1(q72[0..q72.len])
+run1(q73[0..q73.len])
+run1(q74[0..q74.len])
+run1(q75[0..q75.len])
+run1(q76[0..q76.len])
+run1(q77[0..q77.len])
+run1(q78[0..q78.len])
+run1(q79[0..q79.len])
+run1(q80[0..q80.len])
+run1(q81[0..q81.len])
+run1(q82[0..q82.len])
+// ---- etap 11: NOT BETWEEN, LIKE ... ESCAPE, ORDER BY <numer>, ORDER BY <agregat> ----
+q83 = "SELECT count(*) FROM t WHERE n NOT BETWEEN 1 AND 990"
+q84 = "SELECT id FROM t WHERE n NOT BETWEEN 995 AND 999 ORDER BY id LIMIT 4"
+q85 = "SELECT count(*) FROM t WHERE cat NOT BETWEEN 'cat1' AND 'cat2'"
+q86 = "SELECT count(*) FROM t WHERE cat LIKE '%!_%' ESCAPE '!'"
+q87 = "SELECT count(*) FROM t WHERE cat LIKE 'cat1!0' ESCAPE '!'"
+q88 = "SELECT count(*) FROM t WHERE cat LIKE 'cat1_0' ESCAPE '!'"
+q89 = "SELECT DISTINCT n FROM t ORDER BY 1 DESC LIMIT 5"
+q90 = "SELECT DISTINCT cat FROM t ORDER BY 1 LIMIT 3"
+q91 = "SELECT cat, sum(n) FROM t GROUP BY cat ORDER BY sum(n) DESC LIMIT 4"
+q92 = "SELECT cat, avg(val) FROM t GROUP BY cat ORDER BY avg(val) DESC LIMIT 3"
+q93 = "SELECT cat, count(*) FROM t GROUP BY cat ORDER BY count(*) DESC"
+q94 = "SELECT id, n FROM t WHERE n BETWEEN 998 AND 999 ORDER BY n DESC LIMIT 3"
+q95 = "SELECT id, n FROM t WHERE n <= 999 ORDER BY n DESC LIMIT 3"
+run1(q83[0..q83.len])
+run1(q84[0..q84.len])
+run1(q85[0..q85.len])
+run1(q86[0..q86.len])
+run1(q87[0..q87.len])
+run1(q88[0..q88.len])
+run1(q89[0..q89.len])
+run1(q90[0..q90.len])
+run1(q91[0..q91.len])
+run1(q92[0..q92.len])
+run1(q93[0..q93.len])
+run1(q94[0..q94.len])
+run1(q95[0..q95.len])
+q96 = "SELECT cat, count(*) FROM t GROUP BY cat ORDER BY 2 DESC"
+q97 = "SELECT cat FROM t GROUP BY cat ORDER BY count(*) DESC"
+run1(q96[0..q96.len])
+run1(q97[0..q97.len])
+q98 = "SELECT cat FROM t GROUP BY cat ORDER BY 2 DESC LIMIT 1"
+q99 = "SELECT count(*) FROM t WHERE cat LIKE 'c%t1' ESCAPE 'xy'"
+run1(q98[0..q98.len])
+run1(q99[0..q99.len])
 exit(0)
+
